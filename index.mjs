@@ -703,7 +703,7 @@ function lingmaHeaders(url, u, body, site) {
 }
 
 // lingmaModel is a Lingma model as a request carries it
-const lingmaModel = (m) => modelInfo({ key: m.key, display_name: m.name, format: "dashscope", source: "system", max_input_tokens: 180_000 })
+const lingmaModel = (m) => modelInfo({ key: m.key, display_name: m.name, format: "dashscope", source: "system", max_input_tokens: 180_000 }, { lingma: true })
 
 // siteOf is the site an account is served from: its VPC instance's when it
 // was signed in to one, else site. An instance on record that names none
@@ -941,19 +941,19 @@ const MODELS = [
   { id: "fast", name: "Fast", context: 1_000_000 },
   { id: "performance", name: "Performance", context: 1_000_000, efforts: EFF5 },
   { id: "efficient", name: "Efficient", context: 200_000 },
-  { id: "smodel", name: "Sonus", context: 180_000, efforts: EFF5 },
-  { id: "cmodel", name: "Cantus", context: 180_000, efforts: EFF5 },
-  { id: "qmodel_38max", name: "Qwen3.8-Max", context: 180_000, efforts: ["low", "medium", "xhigh"] },
-  { id: "qfmodel", name: "Qwen3.8-Flash", context: 180_000, efforts: ["low", "medium", "xhigh"] },
-  { id: "qmodel_latest", name: "Qwen3.7-Max", context: 1_000_000 },
-  { id: "qmodel", name: "Qwen3.7-Plus", context: 1_000_000 },
-  { id: "kmodel_latest", name: "Kimi-K3", context: 180_000, efforts: ["low", "high", "max"] },
-  { id: "kmodel", name: "Kimi-K2.8-Preview", efforts: ["low", "high", "max"] },
-  { id: "gmodel", name: "GLM-5.3", context: 180_000, efforts: ["low", "high", "max"] },
-  { id: "gfmodel", name: "GLM-5.3-Flash", context: 1_000_000, efforts: ["high", "max"] },
-  { id: "dmodel", name: "DeepSeek-V4-Pro", context: 1_000_000, efforts: ["high", "max"] },
-  { id: "dfmodel", name: "DeepSeek-Flash", context: 1_000_000, efforts: ["low", "high", "max"] },
-  { id: "mmodel", name: "MiniMax-M3", context: 180_000 },
+  { id: "sonus", name: "Sonus", context: 180_000, efforts: EFF5 },
+  { id: "cantus", name: "Cantus", context: 180_000, efforts: EFF5 },
+  { id: "qwen3.8-max", name: "Qwen3.8-Max", context: 180_000, efforts: ["low", "medium", "xhigh"] },
+  { id: "qwen3.8-flash", name: "Qwen3.8-Flash", context: 180_000, efforts: ["low", "medium", "xhigh"] },
+  { id: "qwen3.7-max", name: "Qwen3.7-Max", context: 1_000_000 },
+  { id: "qwen3.7-plus", name: "Qwen3.7-Plus", context: 1_000_000 },
+  { id: "kimi-k3", name: "Kimi-K3", context: 180_000, efforts: ["low", "high", "max"] },
+  { id: "kimi-k2.8-preview", name: "Kimi-K2.8-Preview", efforts: ["low", "high", "max"] },
+  { id: "glm-5.3", name: "GLM-5.3", context: 180_000, efforts: ["low", "high", "max"] },
+  { id: "glm-5.3-flash", name: "GLM-5.3-Flash", context: 1_000_000, efforts: ["high", "max"] },
+  { id: "deepseek-v4-pro", name: "DeepSeek-V4-Pro", context: 1_000_000, efforts: ["high", "max"] },
+  { id: "deepseek-flash", name: "DeepSeek-Flash", context: 1_000_000, efforts: ["low", "high", "max"] },
+  { id: "minimax-m3", name: "MiniMax-M3", context: 180_000 },
 ].map((m) => ({ images: true, ...m }))
 
 // Qoder CN's list when the account's can't be asked: the tiers Qoder CN's
@@ -1061,48 +1061,277 @@ function windowsOf(raw) {
   return { windows, defaultWindow: def }
 }
 
-// Local patch: QwenWork's public id for the qwork catalog's `deepseek-flash`
-// entry. magpie's frontend shows a raw id in small print when a display name
-// does not contain the id's letters/digits, so the public id is the clean
-// slug `deepseek-v4.1-flash-1017`, matching "DeepSeek V4.1 Flash 1017".
-// Upstream keeps the real key (`apiId` / `api.id`), and the old id
-// `deepseek-flash` stays a request alias only (never listed).
+// ---- display limits and tags ---------------------------------------------------
+const CONTEXT_1M = 1_000_000
+const TAG_CHARS = 16
+const isPlainObject = (v) => !!v && typeof v === "object" && !Array.isArray(v)
+const positiveNumber = (v) => {
+  const n = typeof v === "number" ? v : Number(v)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+const nonEmptyTag = (v) => (typeof v === "string" && v.trim() ? v : undefined)
+// contextOfRaw reads an upstream listing entry's real context: snake/camel
+// context_length first (as magpie's reference provider reads it), then
+// Qoder's max_input_tokens. 0 when the entry names none.
+function contextOfRaw(raw) {
+  if (!isPlainObject(raw)) return 0
+  for (const v of [raw.context_length, raw.contextLength, raw.max_input_tokens, raw.maxInputTokens]) {
+    const n = positiveNumber(v)
+    if (n > 0) return n
+  }
+  return 0
+}
+const idKeyOf = (v) => String(v ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "")
+const truncTag = (s) =>
+  [...String(s ?? "").replace(/\s+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").trim()].slice(0, TAG_CHARS).join("").trim()
+// limitContext is the context limit shown to magpie: a real window of 1M or
+// more is normalized to exactly 1,000,000 so the frontend ctxShort prints
+// "1M" (not "1.0M"); a smaller window keeps its real value. The real window
+// stays on the model for windowFor / model_config.max_input_tokens.
+function limitContext(n) {
+  const v = Number(n)
+  if (!Number.isFinite(v) || v <= 0) return 0
+  return v >= CONTEXT_1M ? CONTEXT_1M : Math.round(v)
+}
+// contextTagOf is the model tag (m.tag, at most 16 code points): the K value
+// of a real context under 1M (259K, 400K, 116K, 40K), merged with any tag the
+// model already had ("180K · fast") without losing it; none for 1M or unknown.
+// A real context at or above 1M drops an old leading K tag while keeping any
+// other tag text (180K -> "", "180K · fast" -> "fast").
+function contextTagOf(n, existing = "") {
+  const v = Number(n)
+  const prev = truncTag(existing)
+  if (!Number.isFinite(v) || v <= 0) return prev
+  if (v >= CONTEXT_1M) {
+    const old = /^(\d+(?:\.\d+)?K)(?:\s*·\s*(.*))?$/.exec(prev)
+    return truncTag(old ? (old[2] ?? "") : prev)
+  }
+  const base = `${Math.round(v / 1000)}K`
+  if (!prev) return truncTag(base)
+  if (prev === base || prev.startsWith(`${base} · `) || prev.startsWith(`${base} `)) return truncTag(prev)
+  const old = /^(\d+(?:\.\d+)?K)(?:\s*·\s*(.*))?$/.exec(prev)
+  if (old) {
+    const rest = (old[2] ?? "").trim()
+    return truncTag(rest ? `${base} · ${rest}` : base)
+  }
+  return truncTag(`${base} · ${prev}`)
+}
+// nameWithId makes a display name carry the public id's letters/digits, so
+// magpie's rawId helper does not print the id quietly beside the name.
+function nameWithId(name, id) {
+  const n = String(name ?? "").trim()
+  const k = String(id ?? "").trim()
+  if (!n) return k
+  if (!k) return n
+  return idKeyOf(n).includes(idKeyOf(k)) ? n : `${n} (${k})`
+}
+// limitOf writes only the limits that are known (no guessed 0s).
+function limitOf(m) {
+  const limit = {}
+  const context = limitContext(m?.context ?? 0)
+  if (context > 0) limit.context = context
+  const output = Number(m?.output)
+  if (Number.isFinite(output) && output > 0) limit.output = Math.round(output)
+  return limit
+}
+// normalizeLimitAndTag re-applies the display limit and K tag to a persisted
+// or fallback config entry while keeping any tag the entry already had.
+function normalizeLimitAndTag(entry, realContext) {
+  if (!isPlainObject(entry)) return entry
+  const context = positiveNumber(realContext) || positiveNumber(entry.limit?.context) || 0
+  const limit = isPlainObject(entry.limit) ? { ...entry.limit } : {}
+  const shown = limitContext(context)
+  if (shown > 0) limit.context = shown
+  else delete limit.context
+  const output = positiveNumber(limit.output)
+  if (output > 0) limit.output = Math.round(output)
+  else delete limit.output
+  const tag = contextTagOf(context, entry.tag)
+  const next = { ...entry, limit }
+  if (tag) next.tag = tag
+  else delete next.tag
+  return next
+}
+// mergeModelEntry merges a preferred entry over a fallback one: valid
+// context/output and a non-empty tag/name from the preferred entry win, while
+// missing fields and the rest of the entry stay. It is used to combine an old
+// raw-key slot with its public id entry without dropping either.
+function mergeModelEntry(fallback, preferred) {
+  const f = isPlainObject(fallback) ? fallback : {}
+  const p = isPlainObject(preferred) ? preferred : {}
+  const out = { ...f, ...p }
+  const limit = {}
+  for (const src of [f.limit, p.limit]) {
+    if (!isPlainObject(src)) continue
+    for (const [key, value] of Object.entries(src)) {
+      if (key === "context" || key === "output") {
+        if (positiveNumber(value) > 0) limit[key] = value
+      } else limit[key] = value
+    }
+  }
+  if (Object.keys(limit).length) out.limit = limit
+  else delete out.limit
+  const tag = nonEmptyTag(p.tag) ?? nonEmptyTag(f.tag)
+  if (tag !== undefined) out.tag = tag
+  else delete out.tag
+  const pname = typeof p.name === "string" && p.name.trim() ? p.name : undefined
+  const fname = typeof f.name === "string" && f.name.trim() ? f.name : undefined
+  const name = pname ?? fname
+  if (name !== undefined) out.name = name
+  else delete out.name
+  return out
+}
+// mappedDisplayName keeps a raw slot's own display name when it already
+// carries the public id's letters/digits and does not expose the raw key;
+// otherwise the mapping's clean public name is used.
+function mappedDisplayName(name, pub, rawKey) {
+  const candidate = String(name ?? "").trim()
+  if (
+    candidate &&
+    nameWithId(candidate, pub.id) === candidate &&
+    !(rawKey && idKeyOf(candidate).includes(idKeyOf(rawKey)))
+  ) return candidate
+  return pub.name
+}
+
+// Local patch: public ids for catalog keys whose upstream key is an internal
+// raw id. magpie's frontend shows a raw id in small print when a display name
+// does not contain the id's letters/digits, so each raw key maps to a clean
+// slug its display name carries. Upstream keeps the real key (`key` / `apiId`
+// / `model_config.key`), and the old raw id stays a request alias only
+// (never listed).
 const QWENWORK_PUBLIC_MODELS = {
   "deepseek-flash": { id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" },
 }
-// Local patch: upstream labels that mean the mapped public model, never a
-// real model switch. QwenWork's public gateway reports the provider pool
-// label `qwork-openai-chat-mode-pool`; the qwenwork-intl gateway reports the
-// raw key `deepseek-flash`. Only these known equivalents are rewritten to the
-// public id; any other upstream model stays visible.
+const QODER_PUBLIC_MODELS = {
+  smodel: { id: "sonus", name: "Sonus" },
+  cmodel: { id: "cantus", name: "Cantus" },
+  qmodel_38max: { id: "qwen3.8-max", name: "Qwen3.8-Max" },
+  qfmodel: { id: "qwen3.8-flash", name: "Qwen3.8-Flash" },
+  qmodel_latest: { id: "qwen3.7-max", name: "Qwen3.7-Max" },
+  qmodel: { id: "qwen3.7-plus", name: "Qwen3.7-Plus" },
+  kmodel_latest: { id: "kimi-k3", name: "Kimi-K3" },
+  kmodel: { id: "kimi-k2.8-preview", name: "Kimi-K2.8-Preview" },
+  gmodel: { id: "glm-5.3", name: "GLM-5.3" },
+  gfmodel: { id: "glm-5.3-flash", name: "GLM-5.3-Flash" },
+  dmodel: { id: "deepseek-v4-pro", name: "DeepSeek-V4-Pro" },
+  dfmodel: { id: "deepseek-flash", name: "DeepSeek-Flash" },
+  mmodel: { id: "minimax-m3", name: "MiniMax-M3" },
+  lmodel: { id: "qoduck", name: "QoDuck" },
+}
+const LINGMA_PUBLIC_MODELS = {
+  qmodel_latest: { id: "qwen3.7-max", name: "Qwen3.7-Max" },
+  dashscope_qmodel: { id: "qwen3.7-plus", name: "Qwen3.7-Plus" },
+  q36fmodel: { id: "qwen3.6-flash", name: "Qwen3.6-Flash" },
+}
+const QODER_SITE_IDS = new Set(["qoder", "qoder-cn", "qoder-team"])
+const QWENWORK_SITE_IDS = new Set(["qwenwork", "qwenwork-enterprise"])
+// Qoder CN's persisted config can still carry the Lingma raw slots its
+// dedicated domains used, so its mapping knows those keys too.
+const publicModelsFor = (site) => {
+  if (site?.lingma) return LINGMA_PUBLIC_MODELS
+  if (QWENWORK_SITE_IDS.has(site?.id)) return QWENWORK_PUBLIC_MODELS
+  if (site?.id === "qoder-cn") return { ...QODER_PUBLIC_MODELS, ...LINGMA_PUBLIC_MODELS }
+  if (QODER_SITE_IDS.has(site?.id)) return QODER_PUBLIC_MODELS
+  return {}
+}
+// Local patch: known upstream labels that mean the mapped public model, never
+// a real model switch (kept for reference; servedModelFor now always reports
+// the requested public id, so no upstream label leaks through).
 const QWENWORK_UPSTREAM_LABELS = {
   "deepseek-v4.1-flash-1017": ["deepseek-flash", "qwork-openai-chat-mode-pool"],
 }
-const qwenworkPublicModel = (site, key) =>
-  site?.id === "qwenwork" ? QWENWORK_PUBLIC_MODELS[String(key ?? "").trim()] : undefined
-// publicModelTable renames a fallback model table for the QwenWork provider:
-// a persisted `deepseek-flash` slot becomes its public id (with the mapping
-// kept in apiId / api.id). Unchanged tables are returned as they came.
+const publicModelFor = (site, key) => {
+  const k = String(key ?? "").trim()
+  if (!k) return undefined
+  return publicModelsFor(site)[k]
+}
+// rawKeyForPublic finds the old raw slot a public id came from, so a display
+// name never leaks that raw key.
+const rawKeyForPublic = (site, id) => {
+  for (const [key, pub] of Object.entries(publicModelsFor(site))) {
+    if (key !== id && pub.id === id) return key
+  }
+  return undefined
+}
+// publicDisplayName applies nameWithId to a public id and keeps an old slot
+// name from exposing its raw key.
+function publicDisplayName(site, id, name) {
+  const target = String(id ?? "").trim()
+  if (!target) return String(name ?? "").trim()
+  const rawKey = rawKeyForPublic(site, target)
+  const spec = rawKey ? publicModelsFor(site)[rawKey] : undefined
+  const cleaned = spec ? mappedDisplayName(name, spec, rawKey) : String(name ?? "").trim()
+  return nameWithId(cleaned || target, target)
+}
+// publicModelTable renames a fallback model table: a persisted raw-key slot
+// becomes its public id (with the mapping kept in apiId / api.id) and every
+// entry gets the normalized display limit and K tag. When the table carries
+// both a raw slot and its public id entry, the two are merged (public entry
+// preferred, the old raw slot's tag/name/limit kept as fallback) and only the
+// public id is listed.
 const publicModelTable = (table, site) => {
-  if (!table || typeof table !== "object" || site?.id !== "qwenwork") return table
-  let changed = false
-  const out = {}
+  if (!table || typeof table !== "object" || Array.isArray(table)) return table
+  const rawById = new Map()
   for (const key of Reflect.ownKeys(table)) {
-    const entry = table[key]
-    const pub = typeof key === "string" ? qwenworkPublicModel(site, key) : undefined
-    if (!pub) {
-      out[key] = entry
+    if (typeof key !== "string") continue
+    const pub = publicModelFor(site, key)
+    if (!pub) continue
+    const old = isPlainObject(table[key]) ? table[key] : {}
+    const targetId = pub.id ?? key
+    const apiId = old.apiId ?? old.api?.id ?? key
+    const name = mappedDisplayName(old.name, pub, key)
+    const mapped = { ...old, id: targetId, name, ...(targetId !== key ? { apiId } : {}) }
+    if (targetId !== key && isPlainObject(old.api)) mapped.api = { ...old.api, id: apiId }
+    rawById.set(targetId, mapped)
+  }
+  const out = {}
+  const emitted = new Set()
+  for (const key of Reflect.ownKeys(table)) {
+    if (typeof key !== "string") {
+      out[key] = normalizeLimitAndTag(table[key], table[key]?.limit?.context)
       continue
     }
-    changed = true
-    if (Object.prototype.hasOwnProperty.call(table, pub.id)) continue
-    const old = entry && typeof entry === "object" ? entry : {}
-    const apiId = old.apiId ?? old.api?.id ?? key
-    const next = { ...old, id: pub.id, name: pub.name, apiId }
-    if (old.api && typeof old.api === "object") next.api = { ...old.api, id: apiId }
-    out[pub.id] = next
+    const trimmedKey = key.trim()
+    if (!trimmedKey || trimmedKey === "auto" || trimmedKey === "default") continue
+    if (modelExplicitlyOff(table[key])) continue
+    const pub = publicModelFor(site, key)
+    const targetId = pub ? (pub.id ?? key) : key
+    if (emitted.has(targetId)) continue
+    emitted.add(targetId)
+    if (pub) {
+      const publicEntry = Object.prototype.hasOwnProperty.call(table, targetId) ? table[targetId] : undefined
+      const merged = publicEntry !== undefined ? mergeModelEntry(rawById.get(targetId), publicEntry) : rawById.get(targetId)
+      const normalized = normalizeLimitAndTag(merged, merged?.limit?.context)
+      out[targetId] = { ...normalized, name: publicDisplayName(site, targetId, normalized?.name) }
+      continue
+    }
+    const raw = rawById.get(key)
+    const merged = raw ? mergeModelEntry(raw, table[key]) : table[key]
+    const normalized = normalizeLimitAndTag(merged, merged?.limit?.context)
+    out[key] = { ...normalized, name: publicDisplayName(site, key, normalized?.name) }
   }
-  return changed ? out : table
+  return out
+}
+const modelKeyNames = (m, fallbackKey) =>
+  [fallbackKey, m?.key, m?.id, m?.apiId, m?.api?.id, ...(Array.isArray(m?.aliases) ? m.aliases : [])].filter(
+    (v) => typeof v === "string",
+  )
+const modelNotDisabled = (m, disabled, key) =>
+  !(disabled && disabled.size > 0 && modelKeyNames(m, key).some((v) => disabled.has(v)))
+// omitDisabledModels drops fallback entries whose public id or raw alias the
+// account's listing marks explicitly disabled.
+const omitDisabledModels = (table, disabled) => {
+  if (!disabled || !disabled.size) return table
+  const out = {}
+  for (const key of Reflect.ownKeys(table)) {
+    if (typeof key === "symbol") {
+      out[key] = table[key]
+      continue
+    }
+    if (modelNotDisabled(table[key], disabled, key)) out[key] = table[key]
+  }
+  return out
 }
 
 // modelInfo reads one entry of the account's listing: its efforts and
@@ -1112,14 +1341,16 @@ const publicModelTable = (table, site) => {
 function modelInfo(raw, site) {
   const { windows, defaultWindow } = windowsOf(raw)
   const enterprise = site?.enterpriseModels && raw.source === "organization"
-  const pub = qwenworkPublicModel(site, raw.key)
+  const pub = publicModelFor(site, raw.key)
+  const context = windows.length ? windows[windows.length - 1] : contextOfRaw(raw)
+  const publicId = pub ? pub.id : raw.key
   const m = {
     key: raw.key,
     ...(pub ? { id: pub.id, apiId: raw.key, aliases: [raw.key] } : {}),
     source: raw.source ?? "",
-    name: pub ? pub.name : raw.display_name || raw.key,
+    name: nameWithId(pub ? pub.name : raw.display_name || raw.key, publicId),
     images: !!raw.is_vl,
-    context: windows.length ? windows[windows.length - 1] : raw.max_input_tokens || 0,
+    context,
     windows,
     defaultWindow,
     thinks: !!raw.is_reasoning,
@@ -1146,8 +1377,11 @@ function modelInfo(raw, site) {
       m.efforts.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0))
     }
   }
-    // local patch: expose the listing's max_output_tokens as the output limit
-    m.output = outputCap(m)
+  // local patch: expose the listing's max_output_tokens / max_tokens as the
+  // output limit, and the K tag for a real context under 1M.
+  m.output = outputCap(m)
+  const tag = contextTagOf(context)
+  if (tag) m.tag = tag
   return m
 }
 
@@ -1208,10 +1442,96 @@ function freeView(entries) {
   let off = false
   for (const m of entries) {
     if (!m || ["", "auto", "default"].includes(String(m.key ?? "").trim()) || freeOf(m)) continue
-    if (m.enable) return false
+    if (modelExplicitlyOn(m)) return false
     off = true
   }
   return off
+}
+
+// boolFlag reads an explicit boolean-ish value: TRUE/FALSE/1/0/yes/no/on/off
+// in any case, undefined when the field says neither.
+function boolFlag(v) {
+  if (v === true || v === 1) return true
+  if (v === false || v === 0) return false
+  if (typeof v === "string") {
+    const s = v.trim().toLowerCase()
+    if (s === "true" || s === "1" || s === "yes" || s === "on") return true
+    if (s === "false" || s === "0" || s === "no" || s === "off") return false
+  }
+  return undefined
+}
+// fieldOf reads a field by exact name first, then case-insensitively, so
+// upstream rows that vary Enabled/Disabled still count.
+function fieldOf(obj, name) {
+  if (!obj || typeof obj !== "object") return undefined
+  if (Object.prototype.hasOwnProperty.call(obj, name)) return obj[name]
+  const lower = name.toLowerCase()
+  for (const key of Object.keys(obj)) if (key.toLowerCase() === lower) return obj[key]
+  return undefined
+}
+const OFF_STATUS = new Set(["disabled", "disable", "unavailable", "hidden", "inactive", "off", "offline", "blocked", "forbidden", "denied", "locked", "none", "false"])
+const OFF_VISIBILITY = new Set(["hidden", "disabled", "unavailable"])
+const DISABLED_TRUE_FIELDS = [
+  "disabled", "is_disabled", "isDisabled", "disable", "isDisable",
+  "hidden", "is_hidden", "isHidden", "hide", "isHide", "invisible", "is_invisible", "isInvisible",
+  "unavailable", "is_unavailable", "isUnavailable", "blocked", "is_blocked", "isBlocked",
+  "forbidden", "is_forbidden", "isForbidden", "denied", "is_denied", "isDenied",
+  "locked", "is_locked", "isLocked", "delisted", "is_delisted", "isDelisted", "removed", "deleted",
+]
+const ENABLED_FALSE_FIELDS = [
+  "enable", "enabled", "is_enable", "isEnable", "is_enabled", "isEnabled",
+  "visible", "is_visible", "isVisible", "available", "is_available", "isAvailable",
+  "show", "is_show", "isShow", "allowed", "is_allowed", "isAllowed",
+]
+// offFlags reads only one object's own explicit off/unavailable fields.
+function offFlags(obj) {
+  if (!obj || typeof obj !== "object") return false
+  for (const name of DISABLED_TRUE_FIELDS) if (boolFlag(fieldOf(obj, name)) === true) return true
+  for (const name of ENABLED_FALSE_FIELDS) if (boolFlag(fieldOf(obj, name)) === false) return true
+  for (const name of ["status", "state", "availability", "accessStatus", "access_status"]) {
+    const v = fieldOf(obj, name)
+    if (typeof v === "string") {
+      if (OFF_STATUS.has(v.trim().toLowerCase())) return true
+    } else if (v && typeof v === "object" && !Array.isArray(v)) {
+      const nested = fieldOf(v, "status") ?? fieldOf(v, "value") ?? fieldOf(v, "state")
+      if (typeof nested === "string" && OFF_STATUS.has(nested.trim().toLowerCase())) return true
+    }
+  }
+  for (const name of ["visibility", "visibleState", "visible_state", "visibility_state"]) {
+    const v = fieldOf(obj, name)
+    if (typeof v === "string" && OFF_VISIBILITY.has(v.trim().toLowerCase())) return true
+  }
+  return false
+}
+// modelExplicitlyOff is true only for an explicit disable/unavailable/hidden
+// field (top-level or nested presentation/access objects), never for a missing
+// enable field that only a site's default decides.
+function modelExplicitlyOff(m) {
+  if (!m || typeof m !== "object") return false
+  if (offFlags(m)) return true
+  for (const name of ["presentation", "access", "permission", "permissions", "entitlement", "entitlements", "auth", "authorization"]) {
+    const nested = fieldOf(m, name)
+    if (nested && typeof nested === "object" && !Array.isArray(nested) && modelExplicitlyOff(nested)) return true
+  }
+  return false
+}
+function modelExplicitlyOn(m) {
+  if (!m || typeof m !== "object") return false
+  for (const name of ["enable", "enabled", "is_enable", "isEnable", "is_enabled", "isEnabled"]) {
+    if (boolFlag(fieldOf(m, name)) === true) return true
+  }
+  return false
+}
+// modelEnabled says whether a catalog entry is usable by this account:
+// explicit off/unavailable/hidden fields drop it; an explicit enable keeps it;
+// an entry that names neither is kept on QwenWork's qwork catalog (its fallback
+// rows carry no enable field) and for organization entries, while Qoder's
+// app/chat scenes still require enable as before.
+function modelEnabled(m, site) {
+  if (!m || typeof m !== "object") return false
+  if (modelExplicitlyOff(m)) return false
+  if (modelExplicitlyOn(m)) return true
+  return !!site?.listAllModels || m.source === "organization"
 }
 
 async function fetchListing(site, cred) {
@@ -1238,9 +1558,10 @@ async function fetchListing(site, cred) {
 function configModel(m) {
   const images = !!m.images
   const thinks = !!(m.thinks || m.efforts?.length)
+  const tag = contextTagOf(m.context, m.tag)
   return {
-    name: m.name,
-    limit: { context: m.context ?? 0, output: m.output ?? 0 },
+    name: nameWithId(m.name ?? m.id, m.id),
+    limit: limitOf(m),
     // Said either way, image or no image. A kind left out is not "text only"
     // to magpie: it is "the vendor didn't say", and magpie then falls back to
     // models.dev's vote by bare model id — where a same-named model of
@@ -1251,6 +1572,7 @@ function configModel(m) {
     // it), so those models are the ones most likely to be asked for an image.
     attachment: images,
     modalities: { input: images ? ["text", "image"] : ["text"], output: ["text"] },
+    ...(tag ? { tag } : {}),
     ...(thinks ? { reasoning: true, ...(m.efforts?.length ? { variants: Object.fromEntries(m.efforts.map((e) => [e, { reasoningEffort: e }])) } : {}) } : {}),
     tool_call: true,
   }
@@ -1258,17 +1580,19 @@ function configModel(m) {
 
 function runtimeModel(site, m) {
   const apiId = m.apiId ?? m.id
+  const tag = contextTagOf(m.context, m.tag)
   return {
     id: m.id,
     providerID: site.id,
-    name: m.name ?? m.id,
+    name: nameWithId(m.name ?? m.id, m.id),
     ...(apiId !== m.id ? { apiId } : {}),
     api: { id: apiId, url: site.api, npm: CHAT },
     status: "active",
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: m.context ?? 0, output: m.output ?? 0 },
+    limit: limitOf(m),
+    ...(tag ? { tag } : {}),
     capabilities: {
       temperature: true,
       reasoning: !!m.thinks || !!m.efforts?.length,
@@ -1506,7 +1830,7 @@ function qoderMessages(msgs, opts = {}) {
 // conversation of 180K asking 32K for the reply is sent 400K, not the 200K
 // it would overflow while magpie says the model takes 1M (yetone/magpie#700).
 function windowFor(chat, m, reply = 0) {
-  const base = m.defaultWindow || (m.config?.max_input_tokens > 0 ? m.config.max_input_tokens : 0) || m.context
+  const base = m.defaultWindow || contextOfRaw(m.config) || m.context
   if (!m.windows?.length) return m.context
   const need = Math.ceil(Buffer.byteLength(JSON.stringify({ m: chat.messages ?? [], t: chat.tools ?? [] })) / 3) + Math.max(0, reply)
   if (base > 0 && need <= base) return base
@@ -1695,7 +2019,8 @@ function modelConfig(m, thinking, site) {
   const raw = m.config ?? {}
   const key = String(raw.key ?? m.key ?? "").trim()
   if (!key || ["auto", "default"].includes(key) || key !== m.key) throw new Error(`no Qoder model key for "${m.key ?? ""}"`)
-  const max = Number.isInteger(raw.max_input_tokens) && raw.max_input_tokens > 0 ? raw.max_input_tokens : 200_000
+  const listedMax = contextOfRaw(raw)
+  const max = listedMax > 0 ? Math.round(listedMax) : 200_000
   return {
     key,
     ...(site?.enterpriseModels && raw.source === "organization" && raw.enterprise_model_id != null ? { enterprise_model_id: raw.enterprise_model_id } : {}),
@@ -1895,7 +2220,7 @@ const MAX_TOKENS_RANGE = /\brange of max_tokens should be \[\s*(\d+)\s*,\s*(\d+)
 function outputCap(m) {
   const n = (v) => (Number.isInteger(v) && v > 0 ? v : 0)
   const raw = m?.config ?? {}
-  return n(LEARNED_CAPS.get(m?.key)) || n(raw.max_output_tokens) || n(raw.maxOutputTokens) || n(OUTPUT_CAPS[m?.key])
+  return n(LEARNED_CAPS.get(m?.key)) || n(raw.max_output_tokens) || n(raw.maxOutputTokens) || n(raw.max_tokens) || n(raw.maxTokens) || n(OUTPUT_CAPS[m?.key])
 }
 
 // reclamp is whether the request body was refused for a max_tokens above
@@ -3102,29 +3427,15 @@ const NAMELESS = "the model's native tool call has no name; it is not sent on as
 // opened is a chat reply's events and the first of them, read before
 // anything is answered: a refusal in the stream (Qoder's queue among them)
 // comes first.
-// servedModelFor applies the echo rule: a reply reports the catalog public id
-// (m.id when the catalog maps one, else the requested id), except when
-// upstream names a different model, which is passed through so magpie's
-// swapped-model detection stays visible. Known labels for the same model
-// (key, apiId, display names, aliases, QwenWork pool/intl labels) are
-// rewritten to that public id.
+// servedModelFor applies the echo rule: a reply always reports the requested
+// public model id (m.id when the catalog maps one, else the requested id).
+// Upstream's own raw key, pool label, display name or any other value never
+// leaks into the response, so magpie neither shows a raw id nor flags a false
+// model switch. Both JSON and SSE use the same single value.
 function servedModelFor(upstream, requested, m) {
-  const want = (typeof m?.id === "string" && m.id.trim()) || String(requested ?? "")
-  const got = typeof upstream === "string" ? upstream.trim() : ""
-  if (!got) return want
-  if (!want) return got
-  const same = (v) => typeof v === "string" && v.trim() !== "" && v.trim().toLowerCase() === got.toLowerCase()
-  const known = [
-    m?.key,
-    m?.id,
-    m?.apiId,
-    m?.name,
-    m?.config?.display_name,
-    ...(Array.isArray(m?.aliases) ? m.aliases : []),
-    ...(QWENWORK_UPSTREAM_LABELS[want] ?? []),
-  ]
-  if (same(want) || known.some(same)) return want
-  return got
+  const want = (typeof m?.id === "string" && m.id.trim()) || String(requested ?? "").trim()
+  if (want) return want
+  return typeof upstream === "string" ? upstream.trim() : ""
 }
 
 // idleError is the 504 thrown when an upstream stream sends nothing for idleMs.
@@ -3202,8 +3513,9 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
       return errorResponse({ status: 502, message: "Qoder ended without an answer" })
     }
   }
-  // local patch: drain leading upstream model events, then decide the model
-  // once for both JSON and SSE.
+  // local patch: drain leading upstream model events, then decide the served
+  // public model id once for both JSON and SSE. Later model events never
+  // change it, so both paths echo the same value.
   let upstreamModel = ""
   while (!first.done && typeof first.value?.model === "string") {
     upstreamModel = first.value.model
@@ -3232,7 +3544,6 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
           finish()
           return errorResponse(e.error)
         }
-        if (e.model && !upstreamModel) upstreamModel = e.model
         if (e.text) msg.content += e.text
         if (e.reasoning) reasoning += e.reasoning
         if (e.tool) calls.push({ id: e.tool.id, type: "function", function: { name: e.tool.name, arguments: e.tool.args } })
@@ -3255,7 +3566,7 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
     }
     if (calls.length) msg.tool_calls = calls
     finish()
-    return Response.json({ id, object: "chat.completion", created, model: servedModelFor(upstreamModel, requested, model) || servedModel, choices: [{ index: 0, message: msg, finish_reason: stop }], ...(usage ? { usage } : {}) })
+    return Response.json({ id, object: "chat.completion", created, model: servedModel, choices: [{ index: 0, message: msg, finish_reason: stop }], ...(usage ? { usage } : {}) })
   }
 
   const enc = new TextEncoder()
@@ -3991,17 +4302,17 @@ function packageTitle(b) {
 // flagship falls back to: it serves the same scene but deploys no catalog
 // service (/algo/api/v2/model/list answers 503 there, signed and verified).
 const QWENWORK_MODELS = [
-  { id: "flash", name: "标准", context: 131072, images: false },
-  { id: "pro", name: "高级", context: 131072, images: false },
-  { id: "qwen3.8-max-preview", name: "Qwen3.8-Max", context: 131072, images: false },
+  { id: "flash", name: "标准 Flash", context: 131072, images: false },
+  { id: "pro", name: "高级 Pro", context: 131072, images: false },
+  { id: "qwen3.8-max-preview", name: "Qwen3.8-Max Preview", context: 131072, images: false },
 ]
 const QWORK_FALLBACK_LISTING = {
   // is_vl / is_reasoning / max_input_tokens are copied from the public
   // cloud's list, not checked against a flagship's own models
   qwork: [
-    { key: "flash", display_name: "标准", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
-    { key: "pro", display_name: "高级", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
-    { key: "qwen3.8-max-preview", display_name: "Qwen3.8-Max", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
+    { key: "flash", display_name: "标准 Flash", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
+    { key: "pro", display_name: "高级 Pro", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
+    { key: "qwen3.8-max-preview", display_name: "Qwen3.8-Max Preview", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
   ],
 }
 const QWENWORK_RSA_KEY = `-----BEGIN PUBLIC KEY-----
@@ -4602,20 +4913,42 @@ const makePlugin = (site) => async (input) => {
     // "auto" and "default" route inside Qoder and aren't one model.
     const entries = catalogEntries(listing, s).filter((m) => !["", "auto", "default"].includes(String(m?.key ?? "").trim()))
     const personal = s.enterpriseModels ? entries.filter((m) => m.source !== "organization") : entries
-    // QwenWork's qwork scene carries its whole catalog, disabled too.
-    const l = entries.filter((m) => s.listAllModels || m.enable).map((m) => modelInfo(m, s))
+    // Local patch: only list models the account can really use. Entries
+    // explicitly switched off (enable:false / disabled:true / available:false /
+    // hidden:true) are dropped; an entry without those fields is kept for
+    // QwenWork's qwork catalog and organization entries. If filtering leaves
+    // nothing, fall back to the chat catalog but keep the explicit-disable
+    // constraint: a model the account cannot use is never listed again.
+    const enabled = entries.filter((m) => modelEnabled(m, s))
+    const fallback = entries.filter((m) => !modelExplicitlyOff(m))
+    const chosen = enabled.length ? enabled : fallback
+    const l = chosen.map((m) => modelInfo(m, s))
     // A missing personal key (e.g. a saved pick from the bundled list)
     // is normal for an Enterprise seat. Renew only for subscription
     // models explicitly listed off on a mixed account.
     l.renewMissing = !s.enterpriseModels || (personal.length > 0 && personal.length === entries.length)
-    // Only the subscription models say whether credits are gone or a
-    // stale job token has left the account with just the free models.
+    // Disabled/unavailable keys are tracked separately from off: off is the
+    // personal/subscription quota-and-relogin evidence, while disabled also
+    // covers organization-private keys, which never enter off/relogin.
+    l.disabled = new Set()
+    for (const m of entries) {
+      if (!modelExplicitlyOff(m)) continue
+      const pub = publicModelFor(s, m.key)
+      l.disabled.add(m.key)
+      if (pub) l.disabled.add(pub.id)
+    }
+    // Models the account's listing switches off (and whether credits are gone
+    // or a stale job token has left the account with just the free models).
     l.off = new Set()
+    // Only the personal/subscription entries are shared renewal evidence and
+    // off/relogin hints; an organization's private keys belong to this
+    // sign-in alone (listingKey includes the org) and never enter the shared
+    // served set or the off/relogin branch.
     for (const m of personal) {
       served.add(m.key)
-      const pub = qwenworkPublicModel(s, m.key)
+      const pub = publicModelFor(s, m.key)
       if (pub) served.add(pub.id)
-      if (!m.enable) {
+      if (!modelEnabled(m, s)) {
         l.off.add(m.key)
         if (pub) l.off.add(pub.id)
       }
@@ -4625,8 +4958,10 @@ const makePlugin = (site) => async (input) => {
   }
   // Commit only a confirmed catalog. A free view can be provisional until
   // a second read with the renewed token, both here and in a chat. Don't
-  // revive a catalog retired by a renewal while the read was in flight.
+  // revive a catalog retired by a renewal while the read was in flight, and
+  // never overwrite a last-good catalog with an empty list.
   const rememberModels = (cred, ms) => {
+    if (!ms || !ms.length) return ms
     const key = listingKey(cred)
     if (!site.enterpriseModels || listingKey(latest(cred)) === key) listings.set(key, ms)
     return ms
@@ -4954,6 +5289,17 @@ const makePlugin = (site) => async (input) => {
         ms = await readModels(cred)
         m = listed(ms)
       }
+      // Local patch: an explicit disabled/unavailable key is refused locally
+      // without spending a token renewal or sending it upstream. disabled also
+      // carries organization-private keys (never in off), so a catalog that
+      // fell back on all-disabled entries cannot forward them either; a
+      // personal off key keeps its existing credits-exhausted 429 path.
+      const isOff = () => ms.off?.has(chat.model) ?? false
+      const isDisabled = () => ms.disabled?.has(chat.model) ?? false
+      if (isDisabled() && !isOff())
+        return errorResponse({ status: 400, message: `unknown or disabled model "${chat.model}"` })
+      if (site.listAllModels && isOff())
+        return errorResponse({ status: 400, message: `unknown or disabled model "${chat.model}"` })
       // A model Qoder serves that the account's listing leaves out, or has
       // off, on a job token Qoder no longer honours in full: the token is
       // renewed once (relogin, as for a refused chat) and the list asked
@@ -4964,7 +5310,7 @@ const makePlugin = (site) => async (input) => {
       // organization catalog, including a saved key on the first chat. As
       // in provider.models, check that view once, without sharing the key.
       const hidden = site.enterpriseModels && ms.freeView && !stillFree.has(cred.access)
-      if (!m && getAuth && (ms.off.has(chat.model) || (ms.renewMissing && (served.has(chat.model) || hidden)))) {
+      if ((!m || isOff()) && getAuth && (isOff() || (ms.renewMissing && (served.has(chat.model) || hidden)))) {
         // Off because the credits are used up (plugins#880): on an
         // international personal_professional_trial account Qoder's listing
         // had dfmodel off once the 800 credits were spent, and on again
@@ -4975,7 +5321,7 @@ const makePlugin = (site) => async (input) => {
         // and has off, on an account whose usage read says no credits are
         // left; a usage that can't be read says nothing, and the model goes
         // on to the renewal and the 400 below as before.
-        if (ms.off.has(chat.model)) {
+        if (isOff()) {
           const spent = await creditsSpent(getAuth)
           if (spent) {
             rememberModels(cred, ms)
@@ -4996,6 +5342,9 @@ const makePlugin = (site) => async (input) => {
           m = listed(ms)
         }
       }
+      // A disabled entry that an all-disabled fallback listed is still not
+      // usable: refuse it (400) instead of sending it upstream.
+      if (isOff()) m = undefined
       if (ms !== cached) rememberModels(cred, ms)
     } catch (e) {
       if (e instanceof SignInGone || e?.expired) return signedInError(e)
@@ -5233,8 +5582,8 @@ const makePlugin = (site) => async (input) => {
   const askLingma = async (chat, cred, init, named, getAuth, asked) => {
     asked.cred = cred
     const list = LINGMA_MODELS.map(lingmaModel)
-    const want = list.find((x) => x.key === chat.model)
-    if (!want) return errorResponse({ status: 400, message: `unknown model "${chat.model}"; this dedicated domain serves ${list.map((x) => x.key).join(", ")}` })
+    const want = list.find((x) => x.key === chat.model || x.id === chat.model || (Array.isArray(x.aliases) && x.aliases.includes(chat.model)))
+    if (!want) return errorResponse({ status: 400, message: `unknown model "${chat.model}"; this dedicated domain serves ${list.map((x) => x.id ?? x.key).join(", ")}` })
     const order = [want, ...list.filter((x) => x !== want)]
     const task = taskOf(sessionOf(chat, named), chat)
     const tools = chat.tool_choice !== "none" ? (chat.tools ?? []).filter((t) => t?.type === "function") : []
@@ -5498,12 +5847,33 @@ const makePlugin = (site) => async (input) => {
     async config(config) {
       config.provider ??= {}
       const was = config.provider[ID] ?? {}
-      const rawModels = { ...Object.fromEntries(site.models.map((m) => [m.id, configModel(m)])), ...(was.models ?? {}) }
+      const staticById = new Map(site.models.map((m) => [m.id, m]))
+      const slots = new Map()
+      for (const m of site.models) slots.set(m.id, configModel(m))
+      const wasModels = isPlainObject(was.models) ? was.models : {}
+      const persisted = []
+      for (const [key, entry] of Object.entries(wasModels)) {
+        if (!isPlainObject(entry)) continue
+        const pub = publicModelFor(site, key)
+        const targetId = pub ? (pub.id ?? key) : key
+        persisted.push({ key, entry, pub, targetId, raw: !!pub && targetId !== key })
+      }
+      // Migrate old raw slots first; persisted public-id entries come last so
+      // they win on conflicts. Neither kind replaces the static fallback
+      // wholesale: tag/name/limit from the slot merge into the public entry.
+      for (const slot of persisted.filter((s) => s.raw)) {
+        const mapped = { ...slot.entry, name: mappedDisplayName(slot.entry.name, slot.pub, slot.key) }
+        slots.set(slot.targetId, mergeModelEntry(slots.get(slot.targetId) ?? {}, mapped))
+      }
+      for (const slot of persisted.filter((s) => !s.raw)) {
+        slots.set(slot.targetId, mergeModelEntry(slots.get(slot.targetId) ?? {}, slot.entry))
+      }
       const models = {}
-      for (const [id, entry] of Object.entries(rawModels)) {
-        const pub = qwenworkPublicModel(site, id)
-        if (pub && Object.prototype.hasOwnProperty.call(rawModels, pub.id)) continue
-        models[pub ? pub.id : id] = pub ? { ...entry, name: pub.name } : entry
+      for (const [id, entry] of slots) {
+        const def = staticById.get(id)
+        const realContext = positiveNumber(entry?.limit?.context) || positiveNumber(def?.context) || 0
+        const normalized = normalizeLimitAndTag(entry, realContext)
+        models[id] = { ...normalized, name: publicDisplayName(site, id, normalized?.name) }
       }
       config.provider[ID] = {
         name: site.name,
@@ -5517,15 +5887,22 @@ const makePlugin = (site) => async (input) => {
     provider: {
       id: ID,
       async models(provider, { auth } = {}) {
-        const fallback = () => publicModelTable(provider.models, site)
+        const fallback = () => {
+          const given = provider?.models && typeof provider.models === "object" && !Array.isArray(provider.models) ? provider.models : {}
+          const table = Object.keys(given).length ? given : Object.fromEntries(site.models.map((m) => [m.id, configModel(m)]))
+          return publicModelTable(table, site)
+        }
+        const cleanFallback = (disabled) => omitDisabledModels(fallback(), disabled)
         if (auth?.type !== "oauth") return fallback()
         let cred = auth
         let ms
         let fellBack = false
+        let disabled = new Set()
         try {
           cred = await fresh(async () => auth, false)
           if (renewals.has(cred)) unsaid.add(listingKey(cred))
           ms = await readModels(cred)
+          if (ms.disabled) disabled = new Set(ms.disabled)
           // The free view (freeView) on a job token is what Qoder lists for
           // a token it no longer takes in full: the token is renewed once,
           // as a chat for a model the list has off renews it (plugins#484),
@@ -5548,17 +5925,28 @@ const makePlugin = (site) => async (input) => {
               if (renewals.has(next)) unsaid.add(listingKey(next))
               cred = next
               ms = await readModels(cred)
+              if (ms.disabled) disabled = new Set(ms.disabled)
               if (ms.freeView) stillFree.add(cred.access)
             }
           }
-          if (ms.length || !site.listAllModels) rememberModels(cred, ms)
+          if (ms.length) rememberModels(cred, ms)
           else {
-            // Local patch: an empty qwork catalog (QwenWork) keeps the last good list
+            // Local patch: an empty live catalog keeps the last good list
+            // instead of overwriting it with an empty one, but an explicit
+            // disable constraint still removes those keys from it.
             const last = listings.get(listingKey(cred))
-            if (last?.length) {
-              ms = last
+            const kept = last?.length && disabled.size ? last.filter((m) => modelNotDisabled(m, disabled)) : last
+            if (disabled.size && kept && kept !== last) {
+              kept.disabled = new Set(disabled)
+              kept.off = last.off
+              kept.freeView = last.freeView
+              kept.renewMissing = last.renewMissing
+              listings.set(listingKey(cred), kept)
+            }
+            if (kept?.length) {
+              ms = kept
               fellBack = true
-            } else rememberModels(cred, ms)
+            }
           }
         } catch (e) {
           if (e?.expired) throw Object.assign(new Error(e.message), { signIn: "expired" })
@@ -5566,29 +5954,39 @@ const makePlugin = (site) => async (input) => {
           // personal defaults may share labels but none of its keys.
           // Local patch: last-good applies to QwenWork too, not only enterpriseModels.
           ms = listings.get(listingKey(cred))
-          if (!ms || !ms.length) return fallback()
+          if (!ms || !ms.length) return cleanFallback(disabled)
           fellBack = true
           console.warn(`qoder: ${site.name} model catalog failed (${redactText(e?.message ?? String(e))}); using last good catalog`)
         }
-        if (!ms.length && (!site.enterpriseModels || site.listAllModels)) return fallback()
+        if (!ms.length) return cleanFallback(disabled)
+        if (disabled.size) ms = ms.filter((m) => modelNotDisabled(m, disabled))
+        if (!ms.length) return cleanFallback(disabled)
         const s = siteOf(site, cred)
+        const savedModels = provider?.models && typeof provider.models === "object" ? provider.models : {}
         const out = Object.fromEntries(
-          ms.map((m) => [
-            m.id ?? m.key,
-            runtimeModel(s, {
-              id: m.id ?? m.key,
-              apiId: m.apiId ?? m.key,
-              name: m.name,
-              context: m.context,
-              output: m.output,
-              images: m.images,
-              thinks: m.thinks,
-              efforts: m.thinks ? m.efforts : [],
-              free: m.free,
-              rate: m.rate,
-              rateWas: m.rateWas,
-            }),
-          ]),
+          ms.map((m) => {
+            const id = m.id ?? m.key
+            const savedTag =
+              nonEmptyTag(savedModels[id]?.tag) ??
+              (Array.isArray(m.aliases) ? m.aliases.map((a) => nonEmptyTag(savedModels[a]?.tag)).find((t) => t !== undefined) : undefined)
+            return [
+              id,
+              runtimeModel(s, {
+                id,
+                apiId: m.apiId ?? m.key,
+                name: m.name,
+                context: m.context,
+                output: m.output,
+                images: m.images,
+                thinks: m.thinks,
+                efforts: m.thinks ? m.efforts : [],
+                free: m.free,
+                rate: m.rate,
+                rateWas: m.rateWas,
+                ...(savedTag ? { tag: savedTag } : {}),
+              }),
+            ]
+          }),
         )
         if (fellBack) {
           out[Symbol.for("magpie.fellBack")] = true
@@ -5664,4 +6062,4 @@ export async function QwenWorkEnterpriseAuthPlugin({ client }) {
 export const protocol = { makePlugin, deviceSignIn, openapi, siteOf }
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, campaignMachine, runtimeSpawnSpec, RUNTIMES, campaignPage, campaignTarget, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, LINGMA_MODELS, parseUsage, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady, servedModelFor, errorResponse, opened, runtimeModel, configModel, QWENWORK_MODELS, QWENWORK_PUBLIC_MODELS, retryAfterSeconds, sseIdleMs }
+export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, campaignMachine, runtimeSpawnSpec, RUNTIMES, campaignPage, campaignTarget, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, lingmaModel, LINGMA_MODELS, LINGMA_PUBLIC_MODELS, QODER_PUBLIC_MODELS, publicModelFor, limitContext, contextTagOf, nameWithId, limitOf, normalizeLimitAndTag, publicModelTable, modelEnabled, freeOf, rateOf, windowsOf, windowFor, parseUsage, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady, servedModelFor, errorResponse, opened, runtimeModel, configModel, QWENWORK_MODELS, QWENWORK_PUBLIC_MODELS, retryAfterSeconds, sseIdleMs }

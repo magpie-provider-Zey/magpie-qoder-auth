@@ -36,17 +36,17 @@ async function collect(it) {
   return out
 }
 
-test("servedModelFor rewrites echo, key and display name; passes unknown upstream through", () => {
+test("servedModelFor always rewrites upstream values to the requested public id", () => {
   const m = { key: "flash", name: "标准" }
   assert.equal(servedModelFor("flash", "flash", m), "flash")
   assert.equal(servedModelFor("FLASH", "flash", m), "flash")
   assert.equal(servedModelFor("标准", "flash", m), "flash")
   assert.equal(servedModelFor("", "flash", m), "flash")
-  assert.equal(servedModelFor("other-model", "flash", m), "other-model")
-  assert.equal(servedModelFor("pro", "flash", m), "pro")
+  assert.equal(servedModelFor("other-model", "flash", m), "flash")
+  assert.equal(servedModelFor("pro", "flash", m), "flash")
 })
 
-test("servedModelFor rewrites QwenWork mapped labels and keeps other swaps visible", () => {
+test("servedModelFor rewrites QwenWork mapped labels and never leaks another upstream value", () => {
   const m = {
     key: "deepseek-flash",
     id: "deepseek-v4.1-flash-1017",
@@ -68,9 +68,10 @@ test("servedModelFor rewrites QwenWork mapped labels and keeps other swaps visib
   const bare = { id, name: "DeepSeek V4.1 Flash 1017" }
   assert.equal(servedModelFor("deepseek-flash", id, bare), id)
   assert.equal(servedModelFor("qwork-openai-chat-mode-pool", id, bare), id)
-  assert.equal(servedModelFor("deepseek-v4.1-flash-1214", id, m), "deepseek-v4.1-flash-1214")
-  assert.equal(servedModelFor("qwork-openai-chat-mode-pool", "flash", { key: "flash", name: "标准" }), "qwork-openai-chat-mode-pool")
-  assert.equal(servedModelFor("deepseek-flash", "flash", { key: "flash", name: "标准" }), "deepseek-flash")
+  assert.equal(servedModelFor("deepseek-v4.1-flash-1214", id, m), id)
+  assert.equal(servedModelFor("qwork-openai-chat-mode-pool", "flash", { key: "flash", name: "标准" }), "flash")
+  assert.equal(servedModelFor("deepseek-flash", "flash", { key: "flash", name: "标准" }), "flash")
+  assert.equal(servedModelFor("qwork-openai-chat-mode-pool", "minimax-m4", { key: "minimax-m4", name: "MiniMax M4" }), "minimax-m4")
 })
 
 test("answer echoes the QwenWork public id for a mapped model in JSON and SSE", async () => {
@@ -133,7 +134,7 @@ test("answer normalizes QwenWork pool and intl labels to the public id when host
     "[DONE]",
   ])
   const swapOut = await answer(await opened(swapRes, []), { model: "deepseek-flash", stream: false }, "deepseek-flash", m)
-  assert.equal((await swapOut.json()).model, "deepseek-v4.1-flash-1214")
+  assert.equal((await swapOut.json()).model, want, "upstream raw value never leaks")
 })
 
 test("events yields upstream model first, accepts delta.reasoning, keeps usage", async () => {
@@ -170,7 +171,7 @@ test("answer JSON echoes requested id, not display name, and double-writes reaso
   assert.equal(body.choices[0].message.reasoning, "想")
 })
 
-test("answer JSON passes an unknown upstream model through", async () => {
+test("answer JSON rewrites an unknown upstream model to the requested id", async () => {
   const res = qoderResponse([
     { id: "x", model: "qwen3.8-max-preview", choices: [{ delta: { content: "hi" } }] },
     "[DONE]",
@@ -179,7 +180,7 @@ test("answer JSON passes an unknown upstream model through", async () => {
   const m = { key: "flash", name: "标准" }
   const out = await answer({ it, first }, { model: "flash", stream: false }, "flash", m)
   const body = await out.json()
-  assert.equal(body.model, "qwen3.8-max-preview")
+  assert.equal(body.model, "flash")
 })
 
 test("answer JSON with no upstream model uses the requested id", async () => {
@@ -219,7 +220,7 @@ test("answer SSE echoes requested id in every chunk, double-writes reasoning, en
   assert.equal(usageChunk.usage.total_tokens, 3)
 })
 
-test("answer SSE passes an unknown upstream model through in every chunk", async () => {
+test("answer SSE rewrites an unknown upstream model to the requested id in every chunk", async () => {
   const res = qoderResponse([
     { id: "x", model: "another-model", choices: [{ delta: { content: "hi" } }] },
     "[DONE]",
@@ -228,7 +229,32 @@ test("answer SSE passes an unknown upstream model through in every chunk", async
   const out = await answer({ it, first }, { model: "flash", stream: true }, "flash", { key: "flash", name: "标准" })
   const text = await out.text()
   const lines = text.split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
-  for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, "another-model")
+  for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, "flash")
+})
+
+test("answer JSON and SSE agree when the upstream model arrives after content", async () => {
+  const chunks = [
+    { id: "x", choices: [{ delta: { content: "hi" } }] },
+    { id: "x", model: "late-upstream-model", choices: [{ delta: { content: " there" } }] },
+    { id: "x", model: "late-upstream-model", choices: [], usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } },
+    "[DONE]",
+  ]
+  const m = { key: "deepseek-flash", id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" }
+  const want = "deepseek-v4.1-flash-1017"
+
+  const jsonOut = await answer(await opened(qoderResponse(chunks), []), { model: want, stream: false }, want, m)
+  const body = await jsonOut.json()
+  assert.equal(body.model, want)
+  assert.equal(body.choices[0].message.content, "hi there")
+  assert.equal(body.usage.total_tokens, 3)
+
+  const sseOut = await answer(await opened(qoderResponse(chunks), []), { model: want, stream: true }, want, m)
+  const lines = (await sseOut.text()).split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+  assert.ok(lines.length >= 2)
+  for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, want)
+  const usageChunk = lines.map((l) => JSON.parse(l.slice(6))).find((p) => p.usage)
+  assert.equal(usageChunk.model, want)
+  assert.equal(usageChunk.usage.total_tokens, 3)
 })
 
 test("events and answer survive records split across chunks (and UTF-8 bytes)", async () => {

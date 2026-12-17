@@ -1,5 +1,170 @@
 # CHANGELOG
 
+## 0.2.105-local.6 — 2026-12-18
+
+Third-pass targeted fixes on 0.2.105-local.5. Upstream version unchanged.
+
+### Fixed
+
+- **Organization-private disabled keys** (`index.mjs`): `readModels` keeps
+  a separate `disabled` key set (raw key + public id) for every explicitly
+  disabled/unavailable/hidden entry, while `served` and `off` still come from
+  personal/subscription entries only. When filtering leaves nothing, the
+  fallback keeps the non-chat/alias exclusion and the explicit-disable
+  constraint, so an org-only-disabled catalog never lists those models;
+  `provider.models` also strips disabled keys from last-good/static fallback
+  tables. The loader refuses a disabled key outside `off` (organization
+  private keys) locally with 400 before any relogin/off branch, sending no
+  upstream chat and no refresh/usage call.
+- **Boolean robustness** (`index.mjs`): `modelEnabled` now reads
+  `TRUE/FALSE/1/0/yes/no/on/off` strings case-insensitively and recognizes
+  `enabled` / `isEnabled` / `is_enabled` as positive fields, plus explicit
+  `disabled` / `isDisabled` / `hidden` / `isHidden` / `visible` /
+  `available` / nested `presentation` off fields; false-valued negative
+  flags no longer disable a model.
+- **Old persisted public slots** (`index.mjs`): `config` and
+  `provider.models` fallback apply `nameWithId` to display names (e.g.
+  QwenWork `flash` old name `标准` -> `标准 (flash)`, `pro` old name `高级` ->
+  `高级 (pro)`) while keeping mapped raw keys out of display names.
+- **Qoder CN Lingma slots** (`index.mjs`): qoder-cn public-id lookup also
+  maps `dashscope_qmodel` / `q36fmodel` to `qwen3.7-plus` /
+  `qwen3.6-flash`, so the `config` hook and fallback table migrate old raw
+  slots.
+- **Tests**: 84 -> 88 tests covering org-only-disabled catalog (local 400,
+  `chatCalls=0`), case-insensitive boolean/hidden fields on Qoder/QwenWork,
+  old persisted public slot names in config and fallback, and qoder-cn
+  Lingma config migration.
+
+### Verification
+
+- `node --test`: 88 tests, 88 pass, 0 fail, exit 0 (Node v24.22.1).
+- `node scripts/check.mjs`: `CHECK_OK tests=88 pass=88 fail=0 files=5
+  syntax=11 patterns=25 markers=18`, exit 0.
+- Offline tests only (mocked `fetch`); no real account, catalog or gateway
+  contacted; no installed copy or magpie config synced.
+
+### Not verified
+
+- Live Qoder/Qoder CN/QwenWork catalogs after reload; real `hidden`/`enabled`
+  field shapes beyond the catalog's documented fields.
+
+## 0.2.105-local.5 — 2026-12-18
+
+Second-pass review fixes on 0.2.105-local.4. Upstream version unchanged.
+
+### Fixed
+
+- **Config migration merge** (`index.mjs`): a persisted old raw slot (e.g.
+  `smodel`) is merged into its public id entry instead of being skipped with
+  `continue`; its tag/name/limit fill the public entry, with persisted public
+  values preferred and the static snapshot last. Old raw slots and public
+  entries no longer overwrite each other in either key order.
+- **Fallback table merge / savedTag** (`index.mjs`): `publicModelTable` handles
+  raw and public keys together, keeps the old raw tag when the public entry
+  has none, and follows provider.models `savedTag` precedence (public id tag
+  first, else raw alias tag; blank tags count as absent).
+- **QwenWork enterprise public ids** (`index.mjs`): `site.id =
+  "qwenwork-enterprise"` now uses the QwenWork public id mapping
+  (`deepseek-flash` -> `deepseek-v4.1-flash-1017`) in modelInfo, config and
+  fallback, so ids are not `undefined` and display names do not expose the
+  raw key. No real enterprise flagship catalog was observed; its copied
+  static fallback rows have no mapped raw key.
+- **Context handling** (`index.mjs`): `contextTagOf` strips an old leading K
+  tag when the real context is ≥ 1M (`1M + "180K"` -> no tag, keeping other
+  tag text); the `config` hook prefers a persisted live `limit.context` over
+  the static model snapshot so config and provider.models agree; `modelInfo`
+  also reads `context_length` / `contextLength` (plus `maxInputTokens`), and
+  `windowFor` / `modelConfig` use the same context helper.
+- **Organization private keys** (`index.mjs`): `readModels` updates the shared
+  `served` set and `l.off` from personal/subscription entries only, keeping
+  `source === "organization"` keys in that sign-in's listing and out of the
+  shared relogin and off branches.
+
+### Verification
+
+- `node --test`: 84 tests, 84 pass, 0 fail, exit 0 (Node v24.22.1).
+- `node scripts/check.mjs`: `CHECK_OK tests=84 pass=84 fail=0 files=5
+  syntax=11 patterns=25 markers=18`, exit 0.
+- Offline tests only (mocked `fetch`); no real account, catalog or gateway
+  contacted; no installed copy or magpie config synced.
+
+### Not verified
+
+- Live Qoder/QwenWork/Lingma catalogs after reload, including whether a real
+  `qwenwork-enterprise` catalog carries `deepseek-flash` or other mapped raw
+  keys; its fallback table is still the copied public-cloud list.
+- Real account model availability fields beyond the catalog's own
+  `enable` / `disabled` / `available` / `visible` fields.
+
+## 0.2.105-local.4 — 2026-12-18
+
+Local patch on `@magpie-community/opencode-qoder-auth` 0.2.105. Upstream
+version unchanged.
+
+### Changed
+
+- **Context display and tags** (`index.mjs`): `limitContext` normalizes any
+  real context ≥ 1,000,000 to exactly `1,000,000` in `limit.context` (the
+  frontend then shows `1M`, not `1.0M`), while `modelInfo.context`,
+  `m.windows`, `windowFor` and `model_config.max_input_tokens` keep the real
+  window. Real contexts under 1M keep their `limit.context` and get a model
+  `tag` of `Math.round(context/1000)+"K"` (`259K`, `400K`, `116K`, `40K`,
+  `131K`, `180K`, `200K`); an existing tag is merged as `180K · 原tag` and
+  truncated to 16 code points. 1M or unknown contexts get no context tag.
+  `configModel`, `runtimeModel`, the `config` hook merge, persisted config
+  entries and `provider.models` fallback/saved-tag merging all share the
+  helpers. Unknown `limit.context` / `limit.output` are omitted instead of
+  writing guessed `0`s; `outputCap` also reads `max_tokens` / `maxTokens`.
+- **Availability filter** (`index.mjs`): `modelEnabled` drops entries with
+  `enable:false`, `disabled:true`, `available:false` or
+  `presentation.visible:false` on every site (QwenWork no longer lists
+  disabled models); entries without those fields stay for QwenWork's qwork
+  catalog and organization entries. If filtering leaves nothing,
+  `readModels` falls back to the full catalog. Empty live catalogs never
+  overwrite last-good, and `provider.models` falls back to last-good, then
+  the static config list (or the shipped static models) instead of `{}`.
+  Disabled models are refused locally (400, or existing off-429 handling)
+  and never sent upstream.
+- **Echo / served model** (`index.mjs`): `servedModelFor` now always returns
+  the requested public model id; no raw key, pool label, display name or
+  other upstream value leaks through. `answer` computes `servedModel` once
+  and JSON, SSE and the usage chunk all use it, so a `model` event arriving
+  after content cannot make the two paths diverge.
+- **Public ids and display names** (`index.mjs`): Qoder/CN/Teams raw keys
+  (`smodel`, `cmodel`, `qmodel_38max`, `qfmodel`, `qmodel_latest`, `qmodel`,
+  `kmodel_latest`, `kmodel`, `gmodel`, `gfmodel`, `dmodel`, `dfmodel`,
+  `mmodel`, `lmodel`) and Lingma's three keys map to clean public ids
+  (`sonus`, `cantus`, `qwen3.8-max`, ..., `qoduck`; `qwen3.7-max`,
+  `qwen3.7-plus`, `qwen3.6-flash`). Static `MODELS`, `QWENWORK_MODELS`
+  (`标准 Flash`, `高级 Pro`, `Qwen3.8-Max Preview`), `QWORK_FALLBACK_LISTING`
+  and persisted config slots migrate to those ids; display names carry the
+  public id's letters/digits (`nameWithId`). Upstream still gets the raw key
+  in `key` / `apiId` / `model_config.key` / `X-Model-Key`; old raw ids remain
+  request aliases.
+- **Packaging**: `package.json` `files` now includes `assets/` so the README
+  local logo survives npm tarball installs.
+- **Tests / marker**: 63 → 76 tests covering 1M normalization, real windows,
+  K tags and tag merge/truncation, `max_tokens` output cap, `freeOf`/`rateOf`,
+  persisted config migration, QwenWork/Qoder enable filtering and empty
+  fallback, disabled request refusal, Lingma public ids, saved-tag merge,
+  strict echo and post-content model events. `scripts/check.mjs` markers
+  12 → 18.
+
+### Verification
+
+- `node --test`: 76 tests, 76 pass, 0 fail, exit 0 (Node v24.22.1).
+- `node scripts/check.mjs`: `CHECK_OK tests=76 pass=76 fail=0 files=5
+  syntax=11 patterns=25 markers=18`, exit 0.
+- Offline tests only (mocked `fetch`); no real account or gateway contacted.
+
+### Not verified
+
+- Live Qoder/QwenWork/Lingma catalogs and responses after reload; the
+  running gateway was not reloaded and no installed copy was synced.
+- Real upstream `model` echo values, real account model availability and
+  the enterprise flagship fallback table remain unverified against live
+  accounts.
+
 ## 0.2.105-local.3 — 2026-12-17
 
 Local reversible patch on `@magpie-community/opencode-qoder-auth` 0.2.105

@@ -85,14 +85,17 @@
 
 ### 本地补丁
 
-- 回显修正：聊天响应（JSON 与每个 SSE 块）把 `model` 写成目录公开模型 ID；上游返回同一模型的 key、apiId、显示名或 QwenWork 池标签（`qwork-openai-chat-mode-pool` / `deepseek-flash`）会归一为公开 ID（如 `deepseek-v4.1-flash-1017`），不同模型的真实换模型值原样透传。Qoder、Qoder CN、QwenWork、QwenWork 企业版共用。
+- 回显修正：聊天响应（JSON 与每个 SSE 块）的 `model` 一律写成请求的公开模型 ID；上游返回的 key、apiId、显示名、QwenWork 池标签（`qwork-openai-chat-mode-pool`）或任何其它值都不会透传，旧 raw key 仅作请求别名并归一到公开 ID（如 `deepseek-flash` → `deepseek-v4.1-flash-1017`）。同一个 `servedModel` 供 JSON、SSE 与 usage 共用。Qoder、Qoder CN、Qoder Teams、QwenWork、QwenWork 企业版与 Lingma 专属域共用。
+- 上下文显示：真实窗口 ≥ 1,000,000 的模型 `limit.context` 统一写 `1,000,000`（前端显示 `1M`），真实窗口仍保留给 `windowFor` 与 `model_config.max_input_tokens`；小于 1M 的模型保留真实 `limit.context` 并写模型 tag（如 `259K`、`131K`、`40K`），已有 tag 会合并为 `180K · 原tag` 并按码点截到 16；真实 context ≥ 1M 时会去掉旧的 K tag（如 `180K`），其它 tag 文字保留；未知的 context/output 不再写 0。上下文同时读取 `context_length` / `contextLength` / `max_input_tokens`。
+- 模型权限过滤：只列出账号目录中真实可用的模型，`enable:false`、`enabled:false`、`isEnabled:false`、`disabled:true`、`available:false`、`hidden:true` 或 `presentation.visible:false` 等明确字段的条目会被过滤（字符串布尔不区分大小写，`TRUE/FALSE/1/0/yes/no/on/off` 均识别）；过滤结果为空时按设计回退，但保留非 chat/别名排除和显式禁用约束，不会重新列出禁用模型，也不会覆盖上次成功目录；禁用模型的请求在本地返回 400（或原有的 off/429 处理），不发上游。组织私有且禁用/不可用的 key 即使目录只含这些条目也会从列表和回退表剔除，请求在本地返回 400，不加入共享续期键集合，不触发 relogin/off。
+- 公开 ID：Qoder/CN/Teams 的 `smodel`、`cmodel`、`qmodel_38max`、`qfmodel`、`qmodel_latest`、`qmodel`、`kmodel_latest`、`kmodel`、`gmodel`、`gfmodel`、`dmodel`、`dfmodel`、`mmodel`、`lmodel` 以及 Lingma 的 3 个 raw key 映射为干净公开 ID，QwenWork 与 QwenWork 企业版（`qwenwork-enterprise`）的 `deepseek-flash` 映射为 `deepseek-v4.1-flash-1017`；显示名包含公开 ID 字母数字、不露 raw key；上游请求仍用 raw key（`apiId` / `model_config.key`），旧 raw key 保留为请求别名。config 迁移会把旧 raw 槽位的 tag/name/limit 合并进公开 ID 条目，已持久化的真实 live limit 优先于静态快照；旧持久化公开槽（如 QwenWork `flash`/`pro` 的旧名 `标准`/`高级`）在 config 钩子和 `provider.models` 回退表都会补公开 ID 字母数字到显示名；Qoder CN config 钩子也把 Lingma 旧 raw 槽（`dashscope_qmodel`/`q36fmodel`）迁移到公开 ID。
 - 思考字段 `reasoning_content` 与 `reasoning` 双写（JSON 与 SSE delta）。
 - `src/pacing.mjs` 请求节流，`src/redact.mjs` 凭据脱敏。
 - 细节见 `docs/LOCAL-PATCHES.md`，变更见 `CHANGELOG.md`。
 
 ## 模型目录
 
-`provider.models` 读取账号自己的模型列表（`/algo/api/v2/model/list`，`session_type: "app"`）：保留 `app` 场景启用的模型，并补上只留在 `chat` 场景里、排在其所跟随模型之后的条目。`auto` 与 `default` 不列。推理档位来自 `thinking_config`，上下文取 `context_config` 中最大的窗口（没有窗口字段时保留 `max_input_tokens`）。
+`provider.models` 读取账号自己的模型列表（`/algo/api/v2/model/list`，`session_type: "app"`）：保留 `app` 场景启用的模型，并补上只留在 `chat` 场景里、排在其所跟随模型之后的条目。`auto` 与 `default` 不列；`enable:false` / `enabled:false` / `isEnabled:false` / `disabled:true` / `available:false` / `hidden:true` / `presentation.visible:false` 的模型不列（字符串布尔大小写稳健，过滤为空时按设计回退但保留非 chat/别名排除和显式禁用约束）。推理档位来自 `thinking_config`，上下文取 `context_config` 中最大的窗口（没有窗口字段时取 `context_length` / `contextLength` / `max_input_tokens`）；真实上下文 ≥ 1M 的展示 limit 归一到 `1,000,000`（前端显示 `1M`），不足 1M 的保留真实值并用模型 tag 显示 `Math.round(context/1000)+"K"`；输出取 `max_output_tokens` / `max_tokens`（有值才写）。
 
 登录前 `config` 声明的静态列表（2026-09-30 的列表 + 2026-10-12 的 app Fast）：
 
@@ -109,7 +112,8 @@
 - 所有模型都使用 chat completions 协议（`@ai-sdk/openai-compatible`）。
 - 每个模型条目都显式声明是否接收图片（`attachment` / `modalities.input`），避免 magpie 按同名模型误判。
 - Qoder CN 登录前列出 CLI 用到的档位：Ultimate、Performance、Efficient、Lite；登录后被账号自己的列表替换。
-- Qoder 企业版账号还会追加 `byok_enterprise.organization` 里启用的条目，请求使用条目给出的 key、来源、格式与 `enterprise_model_id`。
+- Qoder 企业版账号还会追加 `byok_enterprise.organization` 里启用的条目，请求使用条目给出的 key、来源、格式与 `enterprise_model_id`；这些组织私有 key 不进入共享续期集合。
+- 静态列表与 live 列表使用同一套公开 ID；本地补丁的旧 raw ID 不再出现在模型列表里，但仍可作为请求别名使用。QwenWork 企业版与 QwenWork 使用同一套公开 ID 映射。
 
 ## 登录与续期
 

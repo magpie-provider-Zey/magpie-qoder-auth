@@ -15,6 +15,7 @@
     "scripts/",
     "tests/",
     "docs/",
+    "assets/",
     "README.md",
     "CHANGELOG.md",
     "NOTICE.md",
@@ -31,6 +32,9 @@
     "千问办公"
   ],
   "license": "MIT",
+  "magpie": {
+    "name": "Qoder 与千问办公"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/magpie-provider-Zey/magpie-qoder-auth.git"
