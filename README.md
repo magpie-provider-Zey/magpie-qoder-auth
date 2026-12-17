@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon.png" width="112" alt="Qoder">
+
 # Qoder / 千问办公 for magpie
 
 ### 一个插件五个供应商：Qoder、Qoder CN、Qoder Teams、QwenWork 和千问办公企业版，同一套 COSY 协议，外加模型回显和请求节流。
