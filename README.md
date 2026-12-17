@@ -230,7 +230,11 @@ itself.
 
 | What Qoder says | What the request returns |
 |---|---|
-| A refused sign-in (no code, or code 105) | 401 |
+| A refused sign-in (no code, or code 105, or explicit sign-in-expired wording) | 401 `lapsed`; renewed once and retried. If renewal fails or is refused, 401 with `X-Magpie-Sign-In: expired` (never `kept`) |
+| A 401/403 with another code (e.g. risk control, permission, content) | Keeps the upstream status and code, `type: "forbidden"` for 403; never reported lapsed and no renewal is tried |
+| A 402 upstream refusal | 402 `insufficient_quota` with a Chinese quota hint (local patch) |
+| A 404 upstream refusal | 404 `model_unavailable` with a Chinese model-unavailable hint (local patch) |
+| A 429 with `Retry-After` | 429, `Retry-After` passed through, and a per-account cooldown opened (local patch) |
 | The qoder.com account or organization changed during a retry | 409; refresh the model list and select a model for the current account |
 | A quota (codes 110, 112–119, 122) | 429 |
 | An upstream model quota (Qoder 101400 with `upstream_code: insufficient_quota`) | 429 with the upstream message and `insufficient_quota`; the sign-in is kept |
@@ -285,20 +289,24 @@ reports for each request.
 
 ### Model names and capabilities
 
-Chat responses report the display name from the same model-list entry
-used to build the request, in both JSON completions and every SSE chunk
-(including usage). A blank name or a name equal to the slot key falls
-back to the requested model ID. This shared behavior applies to Qoder,
-Qoder CN, QwenWork and QwenWork Enterprise, including tier labels.
+Local patch (see `docs/LOCAL-PATCHES.md`): chat responses report the
+requested model ID, in both JSON completions and every SSE chunk (including
+usage). An upstream `model` value that names the same model's key or display
+name (for example `标准`) is rewritten to the requested ID, so a display
+name never becomes the response `model`. A different upstream model value is
+passed through unchanged so a real swap stays visible to magpie. This shared
+behavior applies to Qoder, Qoder CN, QwenWork and QwenWork Enterprise.
 
-Reporting the name does not fetch the model list again. The existing
-cache and model-list refresh behavior remain in place: a model missing
-from the cache still forces a refresh, and normal list refreshes update
-the configuration and name together. Model-list keys, API IDs,
-`X-Model-Key` and `model_config` are unchanged; slots with the same display
-name remain independently selectable. The name describes the catalog
-entry used for the request, not an attestation of the backend that
-executed it.
+Upstream streams may name reasoning as `reasoning_content` or `reasoning`;
+both are accepted in, and both fields are written out with the same text.
+Reasoning output is double-written in JSON (`message.reasoning_content` and
+`message.reasoning`) and in each SSE delta.
+
+The cached model-list behavior remains in place: a model missing from the
+cache still forces a refresh, and normal list refreshes update the
+configuration and name together. Model-list keys, API IDs, `X-Model-Key`
+and `model_config` are unchanged; slots with the same display name remain
+independently selectable.
 
 A request's `model_config` is built as Qoder's own client builds it
 (Qoder CN's CLI 1.1.81, desktop 0.4.3), not sent as the listing entry
@@ -606,9 +614,17 @@ must have their email bound to their account in the admin console, or the
 page answers 用户不存在.
 
 The flagship deploys no model-catalog service (`/algo/api/v2/model/list`
-answers 503 there), so its list falls back to the public cloud's qwork
-models shipped in this package: flash, pro and qwen3.8-max-preview. A 503
-falls back; any other error doesn't.
+answers 503 there), so a 503 falls back to the public cloud's qwork models
+shipped in this package: flash, pro and qwen3.8-max-preview.
+
+Local patch: for QwenWork and QwenWork Enterprise, a catalog failure or an
+empty qwork list keeps the last good catalog for that account (marked
+`magpie.fellBack` and `magpie.stale`) instead of dropping back to the three
+static placeholder models. Only when no last good list exists does
+`provider.models` return the configured static list. `limit.output` uses the
+listing's `max_output_tokens` when present, `is_reasoning` alone (without
+effort levels) now declares `reasoning: true`, and the static QwenWork
+models carry `context: 131072` / `images: false`.
 
 ## Daily check-in
 
@@ -849,3 +865,19 @@ across accounts and provides its own web-search stand-in.
 The protocol (endpoints, COSY envelope, body codec and device flow) comes
 from [CLIProxyAPI](https://github.com/ufec/CLIProxyAPI)'s Qoder support, by
 way of magpie. Its MIT license is in `LICENSE-CLIProxyAPI`.
+
+## Local patch and tests
+
+This installed copy carries a local, reversible patch set:
+
+- `docs/LOCAL-PATCHES.md`: file map, known limits, environment variables,
+  rollback notes.
+- `CHANGELOG.md`: what the local patch changed and what was verified.
+- `NOTICE.md`: attribution and license boundary.
+- `tests/`: offline `node --test` suite (mock fetch, no live requests).
+- `scripts/check.mjs`: syntax, dangerous-pattern, marker checks and the
+  `node --test` gate (fails when 0 tests ran).
+
+Run `node --test` or `node scripts/check.mjs` from this directory. Results
+and verification scope are recorded in `CHANGELOG.md`; live-account
+behavior has not been verified by this patch.

@@ -1,0 +1,286 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { QwenWorkAuthPlugin } from "../index.mjs"
+
+function qwenAuth(overrides = {}) {
+  return {
+    type: "oauth",
+    access: "access-token-1",
+    refresh: "refresh-token-1",
+    deviceToken: "access-token-1",
+    deviceRefresh: "refresh-token-1",
+    deviceChat: true,
+    uid: "u1",
+    vpc: "",
+    machineId: "m1",
+    orgId: "",
+    expires: Date.now() + 3_600_000,
+    ...overrides,
+  }
+}
+
+function clientStub(saved = []) {
+  return {
+    auth: {
+      async lock(_params, fn) {
+        return fn(undefined)
+      },
+      async set(arg) {
+        saved.push(arg)
+      },
+    },
+    app: { async log() {} },
+  }
+}
+
+function jsonResponse(obj, status = 200, headers = {}) {
+  return new Response(typeof obj === "string" ? obj : JSON.stringify(obj), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  })
+}
+
+const LISTING = {
+  qwork: [
+    { key: "deepseek-flash", display_name: "标准", enable: true, is_vl: false, is_reasoning: true, max_input_tokens: 131072, max_output_tokens: 65536 },
+  ],
+}
+
+function frame(obj) {
+  const body = typeof obj === "string" ? obj : JSON.stringify(obj)
+  return `data: ${JSON.stringify({ statusCodeValue: 200, body })}\n\n`
+}
+
+function chatResponse() {
+  return new Response(
+    [
+      frame({ id: "c1", model: "标准", choices: [{ delta: { reasoning_content: "想", content: "你好" } }] }),
+      frame({ id: "c1", model: "标准", choices: [], usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 } }),
+      frame("[DONE]"),
+    ].join(""),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  )
+}
+
+function installFetch(t, handler) {
+  const original = globalThis.fetch
+  globalThis.fetch = async (input, init) => handler(String(input instanceof URL ? input.href : typeof input === "string" ? input : input.url), init)
+  t.after(() => {
+    globalThis.fetch = original
+  })
+}
+
+function withFastGate(t) {
+  const previous = process.env.QODER_MIN_INTERVAL_MS
+  process.env.QODER_MIN_INTERVAL_MS = "0"
+  t.after(() => {
+    if (previous === undefined) delete process.env.QODER_MIN_INTERVAL_MS
+    else process.env.QODER_MIN_INTERVAL_MS = previous
+  })
+}
+
+async function callChat(plugin, auth, body = { model: "deepseek-flash", stream: false, messages: [{ role: "user", content: "hi" }] }) {
+  const loader = await plugin.auth.loader(async () => auth)
+  return loader.fetch("https://gateway.qwenwork.cn/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  })
+}
+
+test("refresh is single-flight per account and spends the refresh token once", async (t) => {
+  withFastGate(t)
+  let refreshCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/deviceToken/refresh")) {
+      refreshCalls += 1
+      await new Promise((r) => setTimeout(r, 20))
+      return jsonResponse({ token: "access-token-2", refresh_token: "refresh-token-2", expires_in: 3600 })
+    }
+    if (url.includes("/account-context")) return jsonResponse({ data: { user: { id: "u1", email: "a@example.com", name: "A" } } })
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const saved = []
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub(saved) })
+  const auth = qwenAuth()
+  const [a, b] = await Promise.all([plugin.auth.refresh(auth), plugin.auth.refresh(auth)])
+  assert.equal(refreshCalls, 1)
+  assert.equal(a.access, "access-token-2")
+  assert.equal(a.refresh, "refresh-token-2")
+  assert.equal(b.access, "access-token-2")
+  // auth.refresh returns the changed fields to magpie, which saves them itself
+  assert.equal(saved.length, 0)
+})
+
+test("failed refresh is not replayed and marks the sign-in expired", async (t) => {
+  withFastGate(t)
+  let refreshCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/deviceToken/refresh")) {
+      refreshCalls += 1
+      return jsonResponse({ message: "expired" }, 401)
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const auth = qwenAuth()
+  await assert.rejects(plugin.auth.refresh(auth), (e) => e?.signIn === "expired")
+  await assert.rejects(plugin.auth.refresh(auth), (e) => e?.signIn === "expired")
+  assert.equal(refreshCalls, 2, "a failed refresh must not be cached or replayed")
+})
+
+test("401 lapsed with failed relogin returns 401 expired (never kept)", async (t) => {
+  withFastGate(t)
+  let refreshCalls = 0
+  let chatCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      chatCalls += 1
+      return jsonResponse({ code: 105, message: "Login expired for Bearer secret-token-abcdef" }, 401)
+    }
+    if (url.includes("/deviceToken/refresh")) {
+      refreshCalls += 1
+      return jsonResponse({ message: "refused" }, 401)
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const res = await callChat(plugin, qwenAuth())
+  assert.equal(res.status, 401)
+  assert.equal(res.headers.get("X-Magpie-Sign-In"), "expired")
+  const body = await res.json()
+  assert.match(body.error.message, /登录已失效/)
+  assert.doesNotMatch(body.error.message, /secret-token-abcdef/)
+  assert.equal(chatCalls, 1)
+  assert.equal(refreshCalls, 1)
+})
+
+test("401 lapsed renews once and retries the chat", async (t) => {
+  withFastGate(t)
+  let refreshCalls = 0
+  let chatCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      chatCalls += 1
+      if (chatCalls === 1) return jsonResponse({ code: 105, message: "Login expired" }, 401)
+      return chatResponse()
+    }
+    if (url.includes("/deviceToken/refresh")) {
+      refreshCalls += 1
+      return jsonResponse({ token: "access-token-2", refresh_token: "refresh-token-2", expires_in: 3600 })
+    }
+    if (url.includes("/account-context")) return jsonResponse({ data: { user: { id: "u1", email: "a@example.com" } } })
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const saved = []
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub(saved) })
+  const res = await callChat(plugin, qwenAuth())
+  assert.equal(res.status, 200)
+  assert.equal(chatCalls, 2)
+  assert.equal(refreshCalls, 1)
+  assert.equal(saved.length, 1)
+  const body = await res.json()
+  assert.equal(body.model, "deepseek-flash")
+  assert.equal(body.choices[0].message.reasoning_content, "想")
+  assert.equal(body.choices[0].message.reasoning, "想")
+})
+
+test("403 risk refusal is not reported lapsed and does not refresh", async (t) => {
+  withFastGate(t)
+  let refreshCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) return jsonResponse({ code: "4100404", message: "risk control blocked" }, 403)
+    if (url.includes("/deviceToken/refresh")) {
+      refreshCalls += 1
+      return jsonResponse({ message: "should not be called" }, 500)
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const res = await callChat(plugin, qwenAuth())
+  assert.equal(res.status, 403)
+  assert.equal(res.headers.get("X-Magpie-Sign-In"), null)
+  assert.equal(refreshCalls, 0)
+  const body = await res.json()
+  assert.equal(body.error.type, "forbidden")
+  assert.match(body.error.message, /不是登录失效/)
+})
+
+test("429 Retry-After is returned and opens a cooldown that blocks the next request", async (t) => {
+  withFastGate(t)
+  let chatCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      chatCalls += 1
+      return jsonResponse({ message: "too many requests" }, 429, { "retry-after": "30" })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const auth = qwenAuth()
+  const first = await callChat(plugin, auth)
+  assert.equal(first.status, 429)
+  assert.equal(first.headers.get("Retry-After"), "30")
+  const second = await callChat(plugin, auth)
+  assert.equal(second.status, 429)
+  assert.ok(Number(second.headers.get("Retry-After")) > 0)
+  const body = await second.json()
+  assert.match(body.error.message, /冷却/)
+  assert.equal(chatCalls, 1, "cooldown must not send another upstream chat")
+})
+
+test("successful SSE chat echoes the requested model id, not the display name", async (t) => {
+  withFastGate(t)
+  installFetch(t, async (url) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) return chatResponse()
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const res = await callChat(plugin, qwenAuth(), { model: "deepseek-flash", stream: true, messages: [{ role: "user", content: "hi" }] })
+  assert.equal(res.status, 200)
+  assert.match(res.headers.get("content-type"), /text\/event-stream/)
+  const text = await res.text()
+  assert.doesNotMatch(text, /"model":"标准"/)
+  const lines = text.split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+  assert.ok(lines.length >= 2)
+  for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, "deepseek-flash")
+  assert.match(text, /"reasoning":"想"/)
+  assert.match(text, /"reasoning_content":"想"/)
+  assert.match(text, /data: \[DONE\]\n\n$/)
+})
+
+test("SSE idle timeout surfaces as 504 stream_idle_timeout before the answer starts", async (t) => {
+  withFastGate(t)
+  const prev = process.env.QODER_SSE_IDLE_MS
+  process.env.QODER_SSE_IDLE_MS = "40"
+  t.after(() => {
+    if (prev === undefined) delete process.env.QODER_SSE_IDLE_MS
+    else process.env.QODER_SSE_IDLE_MS = prev
+  })
+  installFetch(t, async (url) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(": keepalive\n\n"))
+        },
+        pull() {
+          return new Promise(() => {})
+        },
+      })
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const res = await callChat(plugin, qwenAuth())
+  assert.equal(res.status, 504)
+  const body = await res.json()
+  assert.equal(body.error.code, "stream_idle_timeout")
+  assert.match(body.error.message, /SSE 空闲超时/)
+})
