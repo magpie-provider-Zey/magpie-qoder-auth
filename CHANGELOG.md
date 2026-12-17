@@ -1,5 +1,88 @@
 # CHANGELOG
 
+## 0.2.105-local.3 — 2026-12-17
+
+Local reversible patch on `@magpie-community/opencode-qoder-auth` 0.2.105
+(installed copy). Upstream version unchanged.
+
+### Changed
+
+- **Response echo / served model** (`index.mjs`): `servedModelFor` now
+  returns the catalog public id (`m.id` when the catalog maps one, else the
+  requested id) instead of echoing the raw requested id. The QwenWork
+  gateway's upstream pool label `qwork-openai-chat-mode-pool` and the
+  qwenwork-intl raw key `deepseek-flash` are recognized as equivalent labels
+  of the mapped public model `deepseek-v4.1-flash-1017`
+  (`QWENWORK_UPSTREAM_LABELS`); any other upstream model still passes
+  through unchanged, so a real model switch stays visible. This fixes
+  `usage.jsonl` `served` and response `model` showing raw labels when magpie
+  passes `api.id` (`deepseek-flash`) as `body.model`.
+- **Tests**: 61 → 63; updated the old `servedModelFor` assertion that
+  expected `deepseek-flash`, added pool/intl label matrix cases (including
+  unrelated-model passthrough) and JSON/SSE end-to-end cases with the host's
+  `api.id` request and the pool label upstream echo.
+- **Check marker**: `scripts/check.mjs` markers 11 → 12
+  (`QWENWORK_UPSTREAM_LABELS`).
+
+### Verification
+
+- `node --test`: 63 tests, 63 pass, 0 fail, exit 0 (Node v24.22.1).
+- `node scripts/check.mjs`: `CHECK_OK tests=63 pass=63 fail=0 files=5
+  syntax=11 patterns=25 markers=12`, exit 0.
+- `node --check` on `index.mjs`, `src/*.mjs`, `scripts/check.mjs` and all
+  `tests/*.test.mjs`: exit 0.
+- All tests are offline with mocked `fetch`; no real account or gateway
+  was contacted.
+
+### Not verified
+
+- Live QwenWork / qwenwork-intl responses after reload; the running 3425
+  gateway was not reloaded here. The qwenwork-intl provider is installed
+  from `magpie-qwenwork-affiliate` (not this package); its own plugin path
+  was not modified by this patch set.
+- Real upstream `model` echo values and behavior after `magpie plugin
+  off/on` (not run here).
+
+## 0.2.105-local.2 — 2026-12-17
+
+Local reversible patch on `@magpie-community/opencode-qoder-auth` 0.2.105
+(installed copy). Upstream version unchanged.
+
+### Changed
+
+- **QwenWork public model id** (`index.mjs`): the QwenWork public cloud
+  catalog's `deepseek-flash` entry is exposed as the clean public id
+  `deepseek-v4.1-flash-1017` with display name
+  `DeepSeek V4.1 Flash 1017`. The mapping applies to the live qwork catalog
+  (`/algo/api/v2/model/list`), its last-good copy, the `config` hook merge
+  and the `provider.models` fallback table; runtime models carry `id`,
+  `apiId` and `api.id` = `deepseek-flash`. Requests entering upstream keep
+  the real `deepseek-flash` key in `model_config.key`, `X-Model-Key` and
+  `business.model_key`; the old id `deepseek-flash` remains accepted as a
+  request alias only (never listed). Qoder, Qoder CN, Qoder Teams and
+  QwenWork Enterprise model ids are unchanged.
+- **Echo / SSE**: `servedModelFor` rewrites the upstream key,
+  `m.config.display_name` (e.g. `DeepSeek-V4.1-Flash`), public id, `apiId`,
+  new display name and known aliases to the catalog public id; unknown
+  upstream models still pass through unchanged.
+- **Tests**: 54 → 61; updated QwenWork catalog/SSE expectations and added
+  cases for the id map, old-alias requests, upstream request body key,
+  last-good, fallback table, config merge and echo in JSON/SSE.
+
+### Verification
+
+- `node --test`: 61 tests, 61 pass, 0 fail, exit 0 (Node v24.22.1) at
+  local.2; combined with local.3 the repo tree runs 63 tests, 63 pass.
+- `node scripts/check.mjs`: `CHECK_OK tests=61 pass=61 fail=0 files=5
+  syntax=11 patterns=25 markers=11`, exit 0 at local.2.
+- All tests are offline with mocked `fetch`; no real account or gateway
+  was contacted.
+
+### Not verified
+
+- Live QwenWork catalog raw display names, real gateway `model` echoes, and
+  behavior after `magpie plugin off/on` (not run here).
+
 ## 0.2.105-local.1 — 2026-12-17
 
 Local reversible patch on `@magpie-community/opencode-qoder-auth` 0.2.105

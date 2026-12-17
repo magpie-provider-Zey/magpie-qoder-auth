@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { QwenWorkAuthPlugin, _internal } from "../index.mjs"
 
-const { modelInfo, configModel, runtimeModel, QWENWORK_MODELS, SITES } = _internal
+const { modelInfo, configModel, runtimeModel, QWENWORK_MODELS, QWENWORK_PUBLIC_MODELS, SITES } = _internal
 
 test("modelInfo exposes max_output_tokens as output and keeps context/images/reasoning", () => {
   const m = modelInfo({
@@ -19,6 +19,26 @@ test("modelInfo exposes max_output_tokens as output and keeps context/images/rea
   assert.equal(m.images, true)
   assert.equal(m.thinks, true)
   assert.deepEqual(m.efforts, ["low", "high"])
+})
+
+test("QwenWork maps deepseek-flash to the clean public id; other providers keep their ids", () => {
+  assert.deepEqual(QWENWORK_PUBLIC_MODELS["deepseek-flash"], {
+    id: "deepseek-v4.1-flash-1017",
+    name: "DeepSeek V4.1 Flash 1017",
+  })
+  const raw = { key: "deepseek-flash", display_name: "DeepSeek-V4.1-Flash", is_reasoning: true, max_input_tokens: 131072 }
+  const m = modelInfo(raw, SITES.qwenwork)
+  assert.equal(m.key, "deepseek-flash")
+  assert.equal(m.id, "deepseek-v4.1-flash-1017")
+  assert.equal(m.apiId, "deepseek-flash")
+  assert.equal(m.name, "DeepSeek V4.1 Flash 1017")
+  assert.deepEqual(m.aliases, ["deepseek-flash"])
+  assert.equal(m.config, raw)
+  for (const id of ["qoder", "qoder-cn", "qoder-team", "qwenwork-enterprise"]) {
+    const other = modelInfo(raw, SITES[id])
+    assert.equal(other.id, undefined, `${id} keeps no public-id override`)
+    assert.equal(other.name, "DeepSeek-V4.1-Flash")
+  }
 })
 
 test("modelInfo thinking_config sorts efforts and sets alwaysThinks", () => {
@@ -135,10 +155,16 @@ test("QwenWork provider.models uses the live catalog and its capabilities", asyn
   const provider = { models: { flash: {}, pro: {}, "qwen3.8-max-preview": {} } }
   const out = await plugin.provider.models(provider, { auth: qwenAuth() })
   assert.equal(calls, 1)
-  assert.deepEqual(Object.keys(out).sort(), ["deepseek-flash", "kimi-k3.1-pro", "minimax-m4"])
+  assert.deepEqual(Object.keys(out).sort(), ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro", "minimax-m4"])
   assert.equal(out.flash, undefined)
-  assert.deepEqual(out["deepseek-flash"].limit, { context: 131072, output: 65536 })
-  assert.equal(out["deepseek-flash"].capabilities.reasoning, true)
+  assert.equal(out["deepseek-flash"], undefined, "old id is an alias, never a listed model")
+  const ds = out["deepseek-v4.1-flash-1017"]
+  assert.equal(ds.id, "deepseek-v4.1-flash-1017")
+  assert.equal(ds.name, "DeepSeek V4.1 Flash 1017")
+  assert.equal(ds.apiId, "deepseek-flash")
+  assert.equal(ds.api.id, "deepseek-flash")
+  assert.deepEqual(ds.limit, { context: 131072, output: 65536 })
+  assert.equal(ds.capabilities.reasoning, true)
   assert.equal(out["kimi-k3.1-pro"].capabilities.attachment, true)
   assert.equal(out[Symbol.for("magpie.fellBack")], undefined)
 })
@@ -161,21 +187,39 @@ test("QwenWork catalog failure keeps the last good list and marks it stale", asy
   const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
   const provider = { models: { flash: { name: "标准" }, pro: { name: "高级" }, "qwen3.8-max-preview": { name: "Qwen3.8-Max" } } }
   const first = await plugin.provider.models(provider, { auth: qwenAuth() })
-  assert.deepEqual(Object.keys(first).sort(), ["deepseek-flash", "kimi-k3.1-pro", "minimax-m4"])
+  assert.deepEqual(Object.keys(first).sort(), ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro", "minimax-m4"])
 
   mode = "fail"
   const second = await plugin.provider.models(provider, { auth: qwenAuth() })
-  assert.deepEqual(Object.keys(second).sort(), ["deepseek-flash", "kimi-k3.1-pro", "minimax-m4"])
+  assert.deepEqual(Object.keys(second).sort(), ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro", "minimax-m4"])
   assert.equal(second.flash, undefined, "must not fall back to the 3 stale placeholders")
+  assert.equal(second["deepseek-flash"], undefined, "old id stays out of the last-good table")
   assert.equal(second[Symbol.for("magpie.fellBack")], true)
   assert.equal(second[Symbol.for("magpie.stale")], true)
-  assert.equal(second["deepseek-flash"].limit.output, 65536)
+  assert.equal(second["deepseek-v4.1-flash-1017"].limit.output, 65536)
+  assert.equal(second["deepseek-v4.1-flash-1017"].apiId, "deepseek-flash")
+  assert.equal(second["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017")
   assert.ok(warnings.some((w) => /using last good catalog/.test(w)))
 
   mode = "empty"
   const third = await plugin.provider.models(provider, { auth: qwenAuth() })
-  assert.deepEqual(Object.keys(third).sort(), ["deepseek-flash", "kimi-k3.1-pro", "minimax-m4"])
+  assert.deepEqual(Object.keys(third).sort(), ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro", "minimax-m4"])
   assert.equal(third[Symbol.for("magpie.stale")], true)
+})
+
+test("QwenWork provider.models remaps a persisted deepseek-flash fallback slot", async () => {
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const provider = {
+    models: {
+      "deepseek-flash": { name: "标准", limit: { context: 131072, output: 0 }, attachment: false },
+    },
+  }
+  const out = await plugin.provider.models(provider)
+  assert.deepEqual(Object.keys(out), ["deepseek-v4.1-flash-1017"])
+  assert.equal(out["deepseek-v4.1-flash-1017"].id, "deepseek-v4.1-flash-1017")
+  assert.equal(out["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017")
+  assert.equal(out["deepseek-v4.1-flash-1017"].apiId, "deepseek-flash")
+  assert.equal(out["deepseek-v4.1-flash-1017"].limit.context, 131072)
 })
 
 test("QwenWork config hook fills context/images on static models", async () => {
@@ -189,4 +233,24 @@ test("QwenWork config hook fills context/images on static models", async () => {
   assert.deepEqual(models.flash.modalities, { input: ["text"], output: ["text"] })
   assert.ok(models.pro)
   assert.ok(models["qwen3.8-max-preview"])
+})
+
+test("QwenWork config hook renames a persisted deepseek-flash slot to the public id", async () => {
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const config = {
+    provider: {
+      qwenwork: {
+        models: {
+          "deepseek-flash": { name: "标准", limit: { context: 131072, output: 65536 }, tool_call: true },
+        },
+      },
+    },
+  }
+  await plugin.config(config)
+  const models = config.provider.qwenwork.models
+  assert.equal(models["deepseek-flash"], undefined)
+  assert.equal(models["deepseek-v4.1-flash-1017"].name, "DeepSeek V4.1 Flash 1017")
+  assert.deepEqual(models["deepseek-v4.1-flash-1017"].limit, { context: 131072, output: 65536 })
+  assert.ok(models.flash)
+  assert.ok(models.pro)
 })

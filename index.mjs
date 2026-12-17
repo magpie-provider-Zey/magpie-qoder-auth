@@ -1061,6 +1061,50 @@ function windowsOf(raw) {
   return { windows, defaultWindow: def }
 }
 
+// Local patch: QwenWork's public id for the qwork catalog's `deepseek-flash`
+// entry. magpie's frontend shows a raw id in small print when a display name
+// does not contain the id's letters/digits, so the public id is the clean
+// slug `deepseek-v4.1-flash-1017`, matching "DeepSeek V4.1 Flash 1017".
+// Upstream keeps the real key (`apiId` / `api.id`), and the old id
+// `deepseek-flash` stays a request alias only (never listed).
+const QWENWORK_PUBLIC_MODELS = {
+  "deepseek-flash": { id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" },
+}
+// Local patch: upstream labels that mean the mapped public model, never a
+// real model switch. QwenWork's public gateway reports the provider pool
+// label `qwork-openai-chat-mode-pool`; the qwenwork-intl gateway reports the
+// raw key `deepseek-flash`. Only these known equivalents are rewritten to the
+// public id; any other upstream model stays visible.
+const QWENWORK_UPSTREAM_LABELS = {
+  "deepseek-v4.1-flash-1017": ["deepseek-flash", "qwork-openai-chat-mode-pool"],
+}
+const qwenworkPublicModel = (site, key) =>
+  site?.id === "qwenwork" ? QWENWORK_PUBLIC_MODELS[String(key ?? "").trim()] : undefined
+// publicModelTable renames a fallback model table for the QwenWork provider:
+// a persisted `deepseek-flash` slot becomes its public id (with the mapping
+// kept in apiId / api.id). Unchanged tables are returned as they came.
+const publicModelTable = (table, site) => {
+  if (!table || typeof table !== "object" || site?.id !== "qwenwork") return table
+  let changed = false
+  const out = {}
+  for (const key of Reflect.ownKeys(table)) {
+    const entry = table[key]
+    const pub = typeof key === "string" ? qwenworkPublicModel(site, key) : undefined
+    if (!pub) {
+      out[key] = entry
+      continue
+    }
+    changed = true
+    if (Object.prototype.hasOwnProperty.call(table, pub.id)) continue
+    const old = entry && typeof entry === "object" ? entry : {}
+    const apiId = old.apiId ?? old.api?.id ?? key
+    const next = { ...old, id: pub.id, name: pub.name, apiId }
+    if (old.api && typeof old.api === "object") next.api = { ...old.api, id: apiId }
+    out[pub.id] = next
+  }
+  return changed ? out : table
+}
+
 // modelInfo reads one entry of the account's listing: its efforts and
 // default from thinking_config (is_reasoning alone when it has none), and
 // its context: the largest window it offers (windowsOf), since a request
@@ -1068,10 +1112,12 @@ function windowsOf(raw) {
 function modelInfo(raw, site) {
   const { windows, defaultWindow } = windowsOf(raw)
   const enterprise = site?.enterpriseModels && raw.source === "organization"
+  const pub = qwenworkPublicModel(site, raw.key)
   const m = {
     key: raw.key,
+    ...(pub ? { id: pub.id, apiId: raw.key, aliases: [raw.key] } : {}),
     source: raw.source ?? "",
-    name: raw.display_name || raw.key,
+    name: pub ? pub.name : raw.display_name || raw.key,
     images: !!raw.is_vl,
     context: windows.length ? windows[windows.length - 1] : raw.max_input_tokens || 0,
     windows,
@@ -1211,11 +1257,13 @@ function configModel(m) {
 }
 
 function runtimeModel(site, m) {
+  const apiId = m.apiId ?? m.id
   return {
     id: m.id,
     providerID: site.id,
     name: m.name ?? m.id,
-    api: { id: m.id, url: site.api, npm: CHAT },
+    ...(apiId !== m.id ? { apiId } : {}),
+    api: { id: apiId, url: site.api, npm: CHAT },
     status: "active",
     headers: {},
     options: {},
@@ -3054,17 +3102,28 @@ const NAMELESS = "the model's native tool call has no name; it is not sent on as
 // opened is a chat reply's events and the first of them, read before
 // anything is answered: a refusal in the stream (Qoder's queue among them)
 // comes first.
-// servedModelFor applies the echo rule: a reply reports the requested model id,
-// except when upstream names a different model, which is passed through so
-// magpie's swapped-model detection stays visible. Known labels for the same
-// model (its key and display name, e.g. "标准") are rewritten to the request.
+// servedModelFor applies the echo rule: a reply reports the catalog public id
+// (m.id when the catalog maps one, else the requested id), except when
+// upstream names a different model, which is passed through so magpie's
+// swapped-model detection stays visible. Known labels for the same model
+// (key, apiId, display names, aliases, QwenWork pool/intl labels) are
+// rewritten to that public id.
 function servedModelFor(upstream, requested, m) {
-  const want = String(requested ?? "")
+  const want = (typeof m?.id === "string" && m.id.trim()) || String(requested ?? "")
   const got = typeof upstream === "string" ? upstream.trim() : ""
   if (!got) return want
   if (!want) return got
   const same = (v) => typeof v === "string" && v.trim() !== "" && v.trim().toLowerCase() === got.toLowerCase()
-  if (same(want) || same(m?.key) || same(m?.name)) return want
+  const known = [
+    m?.key,
+    m?.id,
+    m?.apiId,
+    m?.name,
+    m?.config?.display_name,
+    ...(Array.isArray(m?.aliases) ? m.aliases : []),
+    ...(QWENWORK_UPSTREAM_LABELS[want] ?? []),
+  ]
+  if (same(want) || known.some(same)) return want
   return got
 }
 
@@ -4554,7 +4613,12 @@ const makePlugin = (site) => async (input) => {
     l.off = new Set()
     for (const m of personal) {
       served.add(m.key)
-      if (!m.enable) l.off.add(m.key)
+      const pub = qwenworkPublicModel(s, m.key)
+      if (pub) served.add(pub.id)
+      if (!m.enable) {
+        l.off.add(m.key)
+        if (pub) l.off.add(pub.id)
+      }
     }
     if (!s.modelScene) l.freeView = freeView(personal)
     return l
@@ -4877,7 +4941,7 @@ const makePlugin = (site) => async (input) => {
     // user's switch says yes, so the request goes once more with
     // Cosy-Paid-Confirmed, and its queue resends with it too
     let paid = false
-    const listed = (ms) => ms.find((x) => x.key === chat.model)
+    const listed = (ms) => ms.find((x) => x.key === chat.model || x.id === chat.model || (Array.isArray(x.aliases) && x.aliases.includes(chat.model)))
     // A different sign-in may have replaced this one while the request
     // was in flight. Never replay this conversation into that account.
     const switched = (next) => site.enterpriseModels && listingKey(next) !== listingKey(cred)
@@ -5434,19 +5498,27 @@ const makePlugin = (site) => async (input) => {
     async config(config) {
       config.provider ??= {}
       const was = config.provider[ID] ?? {}
+      const rawModels = { ...Object.fromEntries(site.models.map((m) => [m.id, configModel(m)])), ...(was.models ?? {}) }
+      const models = {}
+      for (const [id, entry] of Object.entries(rawModels)) {
+        const pub = qwenworkPublicModel(site, id)
+        if (pub && Object.prototype.hasOwnProperty.call(rawModels, pub.id)) continue
+        models[pub ? pub.id : id] = pub ? { ...entry, name: pub.name } : entry
+      }
       config.provider[ID] = {
         name: site.name,
         npm: CHAT,
         api: site.api,
         ...was,
-        models: { ...Object.fromEntries(site.models.map((m) => [m.id, configModel(m)])), ...(was.models ?? {}) },
+        models,
       }
     },
     // the account's own list, as Qoder's client asks it
     provider: {
       id: ID,
       async models(provider, { auth } = {}) {
-        if (auth?.type !== "oauth") return provider.models
+        const fallback = () => publicModelTable(provider.models, site)
+        if (auth?.type !== "oauth") return fallback()
         let cred = auth
         let ms
         let fellBack = false
@@ -5494,17 +5566,18 @@ const makePlugin = (site) => async (input) => {
           // personal defaults may share labels but none of its keys.
           // Local patch: last-good applies to QwenWork too, not only enterpriseModels.
           ms = listings.get(listingKey(cred))
-          if (!ms || !ms.length) return provider.models
+          if (!ms || !ms.length) return fallback()
           fellBack = true
           console.warn(`qoder: ${site.name} model catalog failed (${redactText(e?.message ?? String(e))}); using last good catalog`)
         }
-        if (!ms.length && (!site.enterpriseModels || site.listAllModels)) return provider.models
+        if (!ms.length && (!site.enterpriseModels || site.listAllModels)) return fallback()
         const s = siteOf(site, cred)
         const out = Object.fromEntries(
           ms.map((m) => [
-            m.key,
+            m.id ?? m.key,
             runtimeModel(s, {
-              id: m.key,
+              id: m.id ?? m.key,
+              apiId: m.apiId ?? m.key,
               name: m.name,
               context: m.context,
               output: m.output,
@@ -5591,4 +5664,4 @@ export async function QwenWorkEnterpriseAuthPlugin({ client }) {
 export const protocol = { makePlugin, deviceSignIn, openapi, siteOf }
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, campaignMachine, runtimeSpawnSpec, RUNTIMES, campaignPage, campaignTarget, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, LINGMA_MODELS, parseUsage, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady, servedModelFor, errorResponse, opened, runtimeModel, configModel, QWENWORK_MODELS, retryAfterSeconds, sseIdleMs }
+export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, campaignMachine, runtimeSpawnSpec, RUNTIMES, campaignPage, campaignTarget, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, LINGMA_MODELS, parseUsage, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady, servedModelFor, errorResponse, opened, runtimeModel, configModel, QWENWORK_MODELS, QWENWORK_PUBLIC_MODELS, retryAfterSeconds, sseIdleMs }

@@ -1,4 +1,4 @@
-# Local patch notes (0.2.105-local.1)
+# Local patch notes (0.2.105-local.1 / local.2 / local.3)
 
 This file documents the local, reversible patch on the installed copy of
 `@magpie-community/opencode-qoder-auth@0.2.105`. Upstream package contents
@@ -9,7 +9,7 @@ tested.
 
 | File | Role |
 |---|---|
-| `index.mjs` | Upstream plugin entry; local edits: echo rule, 401/403/402/404, Retry-After, redaction use, QwenWork last-good/stale, capability fields, reasoning double-write, SSE idle timeout, gate wiring |
+| `index.mjs` | Upstream plugin entry; local edits: echo rule, 401/403/402/404, Retry-After, redaction use, QwenWork last-good/stale, QwenWork public id `deepseek-v4.1-flash-1017`, capability fields, reasoning double-write, SSE idle timeout, gate wiring |
 | `opencode.mjs` | Upstream OpenCode 1.x export list (unchanged) |
 | `opencode2.mjs` | Upstream OpenCode 2.x adapter (unchanged) |
 | `src/redact.mjs` | New: `redactText`, `redactHeaders` |
@@ -27,11 +27,22 @@ tested.
 
 ## Behavior details
 
-- **Echo**: `servedModelFor(upstream, requested, m)` returns `requested`
-  when upstream is empty, equals `requested`, `m.key` or `m.name`
-  (case-insensitive); otherwise it returns the upstream string unchanged.
-  JSON and SSE both use this single value. Display names such as `标准`
-  never become the response `model`.
+- **Echo**: `servedModelFor(upstream, requested, m)` returns the catalog
+  public id (`m.id` when the catalog maps one, else `requested`) when
+  upstream is empty or equals the public id, `m.key`, `m.apiId`, `m.name`,
+  `m.config.display_name`, a known alias, or a known QwenWork upstream label
+  (`qwork-openai-chat-mode-pool` for the public gateway, `deepseek-flash`
+  for the intl gateway) (case-insensitive); any other upstream string is
+  returned unchanged so a real model switch stays visible. JSON and SSE both
+  use this single value. Display names such as `标准` or
+  `DeepSeek-V4.1-Flash` never become the response `model`.
+- **QwenWork public id**: for provider `qwenwork`, the catalog's
+  `deepseek-flash` entry is exposed as `deepseek-v4.1-flash-1017` with
+  display name `DeepSeek V4.1 Flash 1017` (`modelInfo`, runtime model `id`,
+  last-good, `config` merge and `provider.models` fallback). Upstream keeps
+  `deepseek-flash` in `model_config.key` / `X-Model-Key` and the runtime
+  model's `apiId` / `api.id`; the old id remains a request alias only.
+  Qoder, Qoder CN, Qoder Teams and QwenWork Enterprise ids are unchanged.
 - **Reasoning**: inbound reads `delta.reasoning_content || delta.reasoning`;
   outbound JSON sets `message.reasoning_content` and `message.reasoning`;
   outbound SSE delta sets both keys.
@@ -80,9 +91,9 @@ tested.
 Run from the plugin directory:
 
 ```text
-node --test                 -> 54 tests, 54 pass, 0 fail, exit 0
-node scripts/check.mjs      -> CHECK_OK tests=54 pass=54 fail=0 files=5
-                               syntax=11 patterns=25 markers=10, exit 0
+node --test                 -> 63 tests, 63 pass, 0 fail, exit 0
+node scripts/check.mjs      -> CHECK_OK tests=63 pass=63 fail=0 files=5
+                               syntax=11 patterns=25 markers=12, exit 0
 ```
 
 `scripts/check.mjs` fails with exit 1 if `tests/*.test.mjs` is missing,
@@ -91,7 +102,8 @@ if `node --test` reports 0 tests, or if any test fails.
 ## Rollback
 
 The local patch set `E:\Claude\.code\magpie-runtime\plugin-patches\magpie-qoder-auth`
-contains the pre-change backup (`backup-20261217-r2-*`) and the patch file
+contains the pre-change backups (`backup-20261217-r2-*`,
+`backup-20261217-uid-*`, `backup-20261217-echo`) and the patch file
 `qoder-0.2.105-to-local.patch` against
 `E:\Claude\.code\magpie-runtime\plugin-patches\_upstream\qoder-0.2.105`.
 To roll back, restore `index.mjs` and `README.md` from the backup and

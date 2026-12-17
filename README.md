@@ -85,7 +85,7 @@
 
 ### 本地补丁
 
-- 回显修正：聊天响应（JSON 与每个 SSE 块）把 `model` 写成请求的模型 ID；上游返回同一模型的 key 或显示名会改写为请求 ID，不同模型的真实换模型值原样透传。Qoder、Qoder CN、QwenWork、QwenWork 企业版共用。
+- 回显修正：聊天响应（JSON 与每个 SSE 块）把 `model` 写成目录公开模型 ID；上游返回同一模型的 key、apiId、显示名或 QwenWork 池标签（`qwork-openai-chat-mode-pool` / `deepseek-flash`）会归一为公开 ID（如 `deepseek-v4.1-flash-1017`），不同模型的真实换模型值原样透传。Qoder、Qoder CN、QwenWork、QwenWork 企业版共用。
 - 思考字段 `reasoning_content` 与 `reasoning` 双写（JSON 与 SSE delta）。
 - `src/pacing.mjs` 请求节流，`src/redact.mjs` 凭据脱敏。
 - 细节见 `docs/LOCAL-PATCHES.md`，变更见 `CHANGELOG.md`。

@@ -65,6 +65,8 @@ const markers = [
   ["index.mjs", "const gate = createAccountGate()"],
   ["index.mjs", "magpie.stale"],
   ["index.mjs", "m.output = outputCap(m)"],
+  ["index.mjs", "QWENWORK_PUBLIC_MODELS"],
+  ["index.mjs", "QWENWORK_UPSTREAM_LABELS"],
   ["index.mjs", "delta.reasoning_content || delta.reasoning"],
   ["src/redact.mjs", "export function redactText"],
   ["src/pacing.mjs", "export function createAccountGate"],

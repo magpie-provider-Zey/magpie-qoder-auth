@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { QwenWorkAuthPlugin } from "../index.mjs"
+import { QwenWorkAuthPlugin, _internal } from "../index.mjs"
 
 function qwenAuth(overrides = {}) {
   return {
@@ -42,7 +42,7 @@ function jsonResponse(obj, status = 200, headers = {}) {
 
 const LISTING = {
   qwork: [
-    { key: "deepseek-flash", display_name: "标准", enable: true, is_vl: false, is_reasoning: true, max_input_tokens: 131072, max_output_tokens: 65536 },
+    { key: "deepseek-flash", display_name: "DeepSeek-V4.1-Flash", enable: true, is_vl: false, is_reasoning: true, max_input_tokens: 131072, max_output_tokens: 65536 },
   ],
 }
 
@@ -51,11 +51,11 @@ function frame(obj) {
   return `data: ${JSON.stringify({ statusCodeValue: 200, body })}\n\n`
 }
 
-function chatResponse() {
+function chatResponse(model = "DeepSeek-V4.1-Flash") {
   return new Response(
     [
-      frame({ id: "c1", model: "标准", choices: [{ delta: { reasoning_content: "想", content: "你好" } }] }),
-      frame({ id: "c1", model: "标准", choices: [], usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 } }),
+      frame({ id: "c1", model, choices: [{ delta: { reasoning_content: "想", content: "你好" } }] }),
+      frame({ id: "c1", model, choices: [], usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 } }),
       frame("[DONE]"),
     ].join(""),
     { status: 200, headers: { "content-type": "text/event-stream" } },
@@ -182,7 +182,7 @@ test("401 lapsed renews once and retries the chat", async (t) => {
   assert.equal(refreshCalls, 1)
   assert.equal(saved.length, 1)
   const body = await res.json()
-  assert.equal(body.model, "deepseek-flash")
+  assert.equal(body.model, "deepseek-v4.1-flash-1017")
   assert.equal(body.choices[0].message.reasoning_content, "想")
   assert.equal(body.choices[0].message.reasoning, "想")
 })
@@ -241,17 +241,86 @@ test("successful SSE chat echoes the requested model id, not the display name", 
     throw new Error(`unexpected fetch ${url}`)
   })
   const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
-  const res = await callChat(plugin, qwenAuth(), { model: "deepseek-flash", stream: true, messages: [{ role: "user", content: "hi" }] })
+  const res = await callChat(plugin, qwenAuth(), { model: "deepseek-v4.1-flash-1017", stream: true, messages: [{ role: "user", content: "hi" }] })
   assert.equal(res.status, 200)
   assert.match(res.headers.get("content-type"), /text\/event-stream/)
   const text = await res.text()
-  assert.doesNotMatch(text, /"model":"标准"/)
+  assert.doesNotMatch(text, /"model":"DeepSeek-V4\.1-Flash"/)
   const lines = text.split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
   assert.ok(lines.length >= 2)
-  for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, "deepseek-flash")
+  for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, "deepseek-v4.1-flash-1017")
   assert.match(text, /"reasoning":"想"/)
   assert.match(text, /"reasoning_content":"想"/)
   assert.match(text, /data: \[DONE\]\n\n$/)
+})
+
+test("QwenWork public id sends upstream deepseek-flash and echoes the public id", async (t) => {
+  withFastGate(t)
+  let sent
+  installFetch(t, async (url, init) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      sent = { headers: init?.headers, body: JSON.parse(_internal.decodeBody(init.body)) }
+      return chatResponse()
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const res = await callChat(plugin, qwenAuth(), { model: "deepseek-v4.1-flash-1017", stream: false, messages: [{ role: "user", content: "hi" }] })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.model, "deepseek-v4.1-flash-1017")
+  assert.equal(body.choices[0].message.content, "你好")
+  assert.equal(sent.body.model_config.key, "deepseek-flash")
+  assert.equal(sent.body.model_config.display_name, "DeepSeek-V4.1-Flash")
+  assert.equal(sent.body.business.model_key, undefined)
+  assert.equal(sent.headers["X-Model-Key"], "deepseek-flash")
+})
+
+test("QwenWork accepts deepseek-flash as an old request alias and echoes the public id", async (t) => {
+  withFastGate(t)
+  let sent
+  installFetch(t, async (url, init) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      sent = JSON.parse(_internal.decodeBody(init.body))
+      return chatResponse()
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const res = await callChat(plugin, qwenAuth(), { model: "deepseek-flash", stream: true, messages: [{ role: "user", content: "hi" }] })
+  assert.equal(res.status, 200)
+  const text = await res.text()
+  const lines = text.split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+  assert.ok(lines.length >= 2)
+  for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, "deepseek-v4.1-flash-1017")
+  assert.equal(sent.model_config.key, "deepseek-flash")
+  assert.equal(sent.model_config.display_name, "DeepSeek-V4.1-Flash")
+})
+
+test("QwenWork echoes the public id when host sends api.id and upstream reports its pool/intl label", async (t) => {
+  withFastGate(t)
+  let upstreamModel = "qwork-openai-chat-mode-pool"
+  let sent
+  installFetch(t, async (url, init) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      sent = JSON.parse(_internal.decodeBody(init.body))
+      return chatResponse(upstreamModel)
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  for (const upstream of ["qwork-openai-chat-mode-pool", "deepseek-flash"]) {
+    upstreamModel = upstream
+    const res = await callChat(plugin, qwenAuth(), { model: "deepseek-flash", stream: false, messages: [{ role: "user", content: "hi" }] })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.model, "deepseek-v4.1-flash-1017", `response model for ${upstream}`)
+    assert.equal(sent.model_config.key, "deepseek-flash")
+    assert.equal(sent.model_config.display_name, "DeepSeek-V4.1-Flash")
+  }
 })
 
 test("SSE idle timeout surfaces as 504 stream_idle_timeout before the answer starts", async (t) => {

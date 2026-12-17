@@ -46,6 +46,96 @@ test("servedModelFor rewrites echo, key and display name; passes unknown upstrea
   assert.equal(servedModelFor("pro", "flash", m), "pro")
 })
 
+test("servedModelFor rewrites QwenWork mapped labels and keeps other swaps visible", () => {
+  const m = {
+    key: "deepseek-flash",
+    id: "deepseek-v4.1-flash-1017",
+    apiId: "deepseek-flash",
+    name: "DeepSeek V4.1 Flash 1017",
+    aliases: ["deepseek-flash"],
+    config: { display_name: "DeepSeek-V4.1-Flash" },
+  }
+  const id = "deepseek-v4.1-flash-1017"
+  assert.equal(servedModelFor("deepseek-flash", id, m), id)
+  assert.equal(servedModelFor("DeepSeek-V4.1-Flash", id, m), id)
+  assert.equal(servedModelFor("DeepSeek V4.1 Flash 1017", id, m), id)
+  assert.equal(servedModelFor("qwork-openai-chat-mode-pool", id, m), id)
+  assert.equal(servedModelFor(id, "deepseek-flash", m), id)
+  assert.equal(servedModelFor("DeepSeek-V4.1-Flash", "deepseek-flash", m), id)
+  assert.equal(servedModelFor("qwork-openai-chat-mode-pool", "deepseek-flash", m), id)
+  assert.equal(servedModelFor("deepseek-flash", "deepseek-flash", m), id)
+  assert.equal(servedModelFor("", "deepseek-flash", m), id)
+  const bare = { id, name: "DeepSeek V4.1 Flash 1017" }
+  assert.equal(servedModelFor("deepseek-flash", id, bare), id)
+  assert.equal(servedModelFor("qwork-openai-chat-mode-pool", id, bare), id)
+  assert.equal(servedModelFor("deepseek-v4.1-flash-1214", id, m), "deepseek-v4.1-flash-1214")
+  assert.equal(servedModelFor("qwork-openai-chat-mode-pool", "flash", { key: "flash", name: "标准" }), "qwork-openai-chat-mode-pool")
+  assert.equal(servedModelFor("deepseek-flash", "flash", { key: "flash", name: "标准" }), "deepseek-flash")
+})
+
+test("answer echoes the QwenWork public id for a mapped model in JSON and SSE", async () => {
+  const m = {
+    key: "deepseek-flash",
+    id: "deepseek-v4.1-flash-1017",
+    apiId: "deepseek-flash",
+    name: "DeepSeek V4.1 Flash 1017",
+    config: { display_name: "DeepSeek-V4.1-Flash" },
+  }
+  const want = "deepseek-v4.1-flash-1017"
+  const jsonRes = qoderResponse([
+    { id: "x", model: "DeepSeek-V4.1-Flash", choices: [{ delta: { content: "hi" } }] },
+    "[DONE]",
+  ])
+  const jsonOpened = await opened(jsonRes, [])
+  const out = await answer(jsonOpened, { model: want, stream: false }, want, m)
+  assert.equal((await out.json()).model, want)
+
+  const sseRes = qoderResponse([
+    { id: "x", model: "DeepSeek-V4.1-Flash", choices: [{ delta: { content: "hi" } }] },
+    "[DONE]",
+  ])
+  const sseOpened = await opened(sseRes, [])
+  const sseOut = await answer(sseOpened, { model: want, stream: true }, want, m)
+  const text = await sseOut.text()
+  const lines = text.split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+  for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, want)
+})
+
+test("answer normalizes QwenWork pool and intl labels to the public id when host sends api.id", async () => {
+  const m = {
+    key: "deepseek-flash",
+    id: "deepseek-v4.1-flash-1017",
+    apiId: "deepseek-flash",
+    name: "DeepSeek V4.1 Flash 1017",
+    aliases: ["deepseek-flash"],
+    config: { display_name: "DeepSeek-V4.1-Flash" },
+  }
+  const want = "deepseek-v4.1-flash-1017"
+  for (const upstream of ["qwork-openai-chat-mode-pool", "deepseek-flash"]) {
+    const jsonRes = qoderResponse([
+      { id: "x", model: upstream, choices: [{ delta: { content: "hi" } }] },
+      "[DONE]",
+    ])
+    const out = await answer(await opened(jsonRes, []), { model: "deepseek-flash", stream: false }, "deepseek-flash", m)
+    assert.equal((await out.json()).model, want, `JSON echo for ${upstream}`)
+
+    const sseRes = qoderResponse([
+      { id: "x", model: upstream, choices: [{ delta: { content: "hi" } }] },
+      "[DONE]",
+    ])
+    const sseOut = await answer(await opened(sseRes, []), { model: "deepseek-flash", stream: true }, "deepseek-flash", m)
+    const lines = (await sseOut.text()).split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+    assert.ok(lines.length >= 1)
+    for (const line of lines) assert.equal(JSON.parse(line.slice(6)).model, want, `SSE echo for ${upstream}`)
+  }
+  const swapRes = qoderResponse([
+    { id: "x", model: "deepseek-v4.1-flash-1214", choices: [{ delta: { content: "hi" } }] },
+    "[DONE]",
+  ])
+  const swapOut = await answer(await opened(swapRes, []), { model: "deepseek-flash", stream: false }, "deepseek-flash", m)
+  assert.equal((await swapOut.json()).model, "deepseek-v4.1-flash-1214")
+})
+
 test("events yields upstream model first, accepts delta.reasoning, keeps usage", async () => {
   const res = qoderResponse([
     { id: "x", model: "标准", choices: [{ delta: { reasoning: "先想一下" } }] },

@@ -11,7 +11,14 @@
     "index.mjs",
     "opencode.mjs",
     "opencode2.mjs",
+    "src/",
+    "scripts/",
+    "tests/",
+    "docs/",
     "README.md",
+    "CHANGELOG.md",
+    "NOTICE.md",
+    "PROVENANCE.md",
     "LICENSE-CLIProxyAPI"
   ],
   "keywords": [
@@ -27,5 +34,9 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/magpie-provider-Zey/magpie-qoder-auth.git"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node scripts/check.mjs"
   }
 }
