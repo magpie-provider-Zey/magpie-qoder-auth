@@ -35,13 +35,13 @@
 ### Qoder 与国际站
 
 - 聊天入口：`POST https://api3.qoder.sh/algo/api/v2/service/pro/sse/agent_chat_generation`；模型列表 `/algo/api/v2/model/list`。
-- 请求体用客户端自己的编码器编码，并用客户端的 COSY 信封签名。信封里带：RSA 包裹密钥 AES 加密的账号、MD5 签名、机器码和客户端请求头。`Cosy-Version` 跟随 Qoder 桌面端当前携带的 worker 运行时版本（0.6.8 为 `1.1.107-hotfix.5`）。`Cosy-ClientType` 表明是桌面端。
+- 请求体用客户端自己的编码器编码，并用客户端的 COSY 信封签名。信封里带：RSA 包裹密钥 AES 加密的账号、MD5 签名、机器码和客户端请求头。`Cosy-Version` 跟随 Qoder 桌面端携带的 worker 运行时版本（0.6.8 为 `1.1.107-hotfix.5`）。`Cosy-ClientType` 表明是桌面端。
 - 发出去的提示词会先做几处改写，避免被上游判成别的客户端：
   - Qoder 自己的 system 行排在用户 system 之前。
   - Claude Code 的身份行改写成 Claude Agent SDK 的身份行；Kimi Code 的身份行改写成 `You are a coding agent, ...`。
   - DeepSeek Harness 的开场行在 `powered by` 前补一个逗号；ZCode、Codex 这类“名字 + 逗号”的开场改成两句。Qoder 自己的名字保持原样。
   - 消息转成文本与图片块；工具调用与结果转成 OpenAI tool 轮次；工具转成 Qoder 的原生 function tools。
-  - 客户端丢了 id 的结果按顺序回答本轮调用；没有可回答调用的结果作为文本放进用户轮。
+  - 客户端丢了 id 的结果按顺序回答同一轮调用；没有可回答调用的结果作为文本放进用户轮。
   - `response_format`（含 Responses 的 `text.format` 与 Anthropic 的 `output_config.format`）按 Qoder CLI 的做法走 `StructuredOutput` 工具，或在 system 末尾声明 schema。
 - 缓存标记与 Qoder 客户端一致：最后一个用户轮携带 `cache_control: ephemeral`，`session_id` 为会话头（或其他 agent 自己的会话头）的哈希；每次请求有独立的 `request_id` 与 `chat_record_id`。
 - 一个用户提示词产生的所有调用合成一个任务：共享 `request_set_id`（即 `business.id`）和 `business.begin_at`，`business.stage` 在调用被回答前是 `start`，之后是 `processing`。任务最多保留 512 个，最后一次调用后保留 2 小时。
@@ -87,7 +87,7 @@
 
 - 回显修正：聊天响应（JSON 与每个 SSE 块）的 `model` 一律写成请求的公开模型 ID；上游返回的 key、apiId、显示名、QwenWork 池标签（`qwork-openai-chat-mode-pool`）或任何其它值都不会透传，旧 raw key 仅作请求别名并归一到公开 ID（如 `deepseek-flash` → `deepseek-v4.1-flash-1017`）。同一个 `servedModel` 供 JSON、SSE 与 usage 共用。Qoder、Qoder CN、Qoder Teams、QwenWork、QwenWork 企业版与 Lingma 专属域共用。
 - 上下文显示：真实窗口 ≥ 1,000,000 的模型 `limit.context` 统一写 `1,000,000`（前端显示 `1M`），真实窗口仍保留给 `windowFor` 与 `model_config.max_input_tokens`；小于 1M 的模型保留真实 `limit.context` 并写模型 tag（如 `259K`、`131K`、`40K`），已有 tag 会合并为 `180K · 原tag` 并按码点截到 16；真实 context ≥ 1M 时会去掉旧的 K tag（如 `180K`），其它 tag 文字保留；未知的 context/output 不再写 0。上下文同时读取 `context_length` / `contextLength` / `max_input_tokens`。
-- 模型权限过滤：只列出账号目录中真实可用的模型，`enable:false`、`enabled:false`、`isEnabled:false`、`disabled:true`、`available:false`、`hidden:true` 或 `presentation.visible:false` 等明确字段的条目会被过滤（字符串布尔不区分大小写，`TRUE/FALSE/1/0/yes/no/on/off` 均识别）；过滤结果为空时按设计回退，但保留非 chat/别名排除和显式禁用约束，不会重新列出禁用模型，也不会覆盖上次成功目录；禁用模型的请求在本地返回 400（或原有的 off/429 处理），不发上游。组织私有且禁用/不可用的 key 即使目录只含这些条目也会从列表和回退表剔除，请求在本地返回 400，不加入共享续期键集合，不触发 relogin/off。
+- 模型权限过滤：只列出账号目录中真实可用的模型，`enable:false`、`enabled:false`、`isEnabled:false`、`disabled:true`、`available:false`、`hidden:true` 或 `presentation.visible:false` 等明确字段的条目会被过滤（字符串布尔不区分大小写，`TRUE/FALSE/1/0/yes/no/on/off` 均识别）；过滤结果为空时按设计回退，但保留非 chat/别名排除和显式禁用约束，不会重新列出禁用模型，也不会覆盖成功读取的目录；禁用模型的请求在本地返回 400（或原有的 off/429 处理），不发上游。组织私有且禁用/不可用的 key 即使目录只含这些条目也会从列表和回退表剔除，请求在本地返回 400，不加入共享续期键集合，不触发 relogin/off。
 - 公开 ID：Qoder/CN/Teams 的 `smodel`、`cmodel`、`qmodel_38max`、`qfmodel`、`qmodel_latest`、`qmodel`、`kmodel_latest`、`kmodel`、`gmodel`、`gfmodel`、`dmodel`、`dfmodel`、`mmodel`、`lmodel` 以及 Lingma 的 3 个 raw key 映射为干净公开 ID，QwenWork 与 QwenWork 企业版（`qwenwork-enterprise`）的 `deepseek-flash` 映射为 `deepseek-v4.1-flash-1017`；显示名包含公开 ID 字母数字、不露 raw key；上游请求仍用 raw key（`apiId` / `model_config.key`），旧 raw key 保留为请求别名。config 迁移会把旧 raw 槽位的 tag/name/limit 合并进公开 ID 条目，已持久化的真实 live limit 优先于静态快照；旧持久化公开槽（如 QwenWork `flash`/`pro` 的旧名 `标准`/`高级`）在 config 钩子和 `provider.models` 回退表都会补公开 ID 字母数字到显示名；Qoder CN config 钩子也把 Lingma 旧 raw 槽（`dashscope_qmodel`/`q36fmodel`）迁移到公开 ID。
 - 思考字段 `reasoning_content` 与 `reasoning` 双写（JSON 与 SSE delta）。
 - `src/pacing.mjs` 请求节流，`src/redact.mjs` 凭据脱敏。
@@ -97,7 +97,7 @@
 
 `provider.models` 读取账号自己的模型列表（`/algo/api/v2/model/list`，`session_type: "app"`）：保留 `app` 场景启用的模型，并补上只留在 `chat` 场景里、排在其所跟随模型之后的条目。`auto` 与 `default` 不列；`enable:false` / `enabled:false` / `isEnabled:false` / `disabled:true` / `available:false` / `hidden:true` / `presentation.visible:false` 的模型不列（字符串布尔大小写稳健，过滤为空时按设计回退但保留非 chat/别名排除和显式禁用约束）。推理档位来自 `thinking_config`，上下文取 `context_config` 中最大的窗口（没有窗口字段时取 `context_length` / `contextLength` / `max_input_tokens`）；真实上下文 ≥ 1M 的展示 limit 归一到 `1,000,000`（前端显示 `1M`），不足 1M 的保留真实值并用模型 tag 显示 `Math.round(context/1000)+"K"`；输出取 `max_output_tokens` / `max_tokens`（有值才写）。
 
-登录前 `config` 声明的静态列表（2026-09-30 的列表 + 2026-10-12 的 app Fast）：
+登录前 `config` 声明的内置静态目录（实际列表以账号目录为准）：
 
 | 系列 | 模型 |
 |---|---|
@@ -113,7 +113,7 @@
 - 每个模型条目都显式声明是否接收图片（`attachment` / `modalities.input`），避免 magpie 按同名模型误判。
 - Qoder CN 登录前列出 CLI 用到的档位：Ultimate、Performance、Efficient、Lite；登录后被账号自己的列表替换。
 - Qoder 企业版账号还会追加 `byok_enterprise.organization` 里启用的条目，请求使用条目给出的 key、来源、格式与 `enterprise_model_id`；这些组织私有 key 不进入共享续期集合。
-- 静态列表与 live 列表使用同一套公开 ID；本地补丁的旧 raw ID 不再出现在模型列表里，但仍可作为请求别名使用。QwenWork 企业版与 QwenWork 使用同一套公开 ID 映射。
+- 静态列表与 live 列表使用同一套公开 ID；本地补丁的旧 raw ID 不会列入模型列表，但仍可作为请求别名使用。QwenWork 企业版与 QwenWork 使用同一套公开 ID 映射。
 
 ## 登录与续期
 
@@ -132,7 +132,7 @@
   - device token 没有记录到期时间，被 Qoder 拒绝时轮换；Qoder CN 的 device-token 账号里它就是聊天令牌。
   - 续期被拒（401/403）表示需要重新登录；其它失败稍后再试。
 - 账号显示名：手机号显示为打码形式（`138****8000`）；Teams 账号显示为 `email · 组织`。`accountId` 是账号身份，永不改变。
-- 凭据保存的字段：job token、refresh token 与到期时间、uid、device token、本次登录生成的 machine id。OpenCode 存在 `auth.json`，magpie 存在 `plugin-auth.json`。
+- 凭据保存的字段：job token、refresh token 与到期时间、uid、device token、登录时生成的 machine id。OpenCode 存在 `auth.json`，magpie 存在 `plugin-auth.json`。
 
 ## 额度
 
@@ -149,7 +149,7 @@
 - 每日 100 Credits 的窗口是北京时间 10:00 到次日 09:59；每个能判断窗口的返回值都带 `until`（下一期开启时间 + 1 分钟），magpie 到点再查。
 - 国际站签到需要 Qoder 原生设备身份（`Cosy-MachineToken`、`Cosy-MachineType`，有 `Cosy-MachineCode` 时一并带上），从 Qoder 桌面端或 Qoder CLI 的 `runtime-info` 读取，内存缓存 1 小时；找不到 helper 时当天返回 `ineligible` 并提示安装 Qoder 或设置 `QODER_RUNTIME_INFO`。插件不会伪造设备身份。
 - Qoder CN 使用自己的 `runtime-info`（环境 `0`）；可用 `QODERCN_RUNTIME_INFO` 指定路径。没有设备身份时仍按原方式请求。
-- 自 2026-11-19 10:00（北京）起，免费（体验版，`personal_standard`）账号不再获得每日额度；签到读不到可领活动且套餐是 `personal_standard` 时返回 `ineligible` 并给出说明链接。
+- 免费（体验版，`personal_standard`）账号不获得每日额度；签到读不到可领活动且套餐是 `personal_standard` 时返回 `ineligible` 并给出说明链接。
 - 签到开关在 magpie 的插件选项里；没有其它后台任务。
 
 ## 安装与测试
@@ -158,7 +158,7 @@
 magpie plugin add github:magpie-provider-Zey/magpie-qoder-auth
 ```
 
-仓库是私有的，本机 git 需要具备对应 GitHub 授权，例如先执行 `gh auth login`。
+仓库是私有的，本地 git 需要具备对应 GitHub 授权，例如先执行 `gh auth login`。
 
 ```bash
 node --test
@@ -178,18 +178,14 @@ src/redact.mjs          凭据脱敏（本地补丁）
 docs/LOCAL-PATCHES.md   本地补丁的文件对照、已知限制、环境变量与回滚
 tests/                  离线 node --test（mock fetch，不发真实请求）
 scripts/check.mjs       工程门禁
-CHANGELOG.md            变更与验证记录
+CHANGELOG.md            变更记录
 NOTICE.md / PROVENANCE.md / LICENSE-CLIProxyAPI  来源、归属与许可
 ```
 
 ## 已知限制
 
-- VPC 实例、企业版专属域、Lingma 1.0 专属域三种入口的规则来自 Qoder IDE 代码与真实账号报告，本插件尚未在对应的真实账号上验证。
-- 免费账号的签到行为、Qoder CN 是否对缺少设备身份的请求隐藏签到，均来自官方页面与客户端推断，未经真实账号验证。
 - 非流式请求在 Qoder 队列中最多等 4 分钟；流式请求最长等 1 小时，但 Claude Code 连续 30 次 ping 约 35 分钟后会自行断开。
 - 排队中的请求会占用 Qoder 队列租约，直到 `/api/v2/service/ask/finish` 被调用（放弃等待、取消或任务结束时）。
-- 本地补丁的线上行为未做真机验证；`CHANGELOG.md` 有记录。
-- `cpk_` 套餐账号、网关自动切换等上游行为只做了离线 mock 与文档对齐。
 - Qoder 的协议与 `Cosy-Version` 来自桌面端静态分析，上游更新可能导致失效。
 
 ## 许可与来源
