@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 0.2.105-local.7 — 2026-12-21
+
+QwenWork balance window: only report `runsOutAt` / `runsOut` when the soonest lapsing wallet batch covers the whole remaining balance. A smaller soon-lapsing batch on a balance-only window (no total, so magpie's pace `expiring()` treats any `runsOutAt` as the whole balance lapsing) inflated QwenWork's pace to ~12 for 0.0284 of 4.878 credits; now the window keeps the balance display without expiry fields and pace falls back to the default ~0.6. `nextLapse` and `parseAccountContext` are exported through `_internal` with an injectable `now`; new `tests/qwenwork-quota.test.mjs` covers partial vs whole batches, multiple batches, expired/empty batches and total-based windows.
+
 ## 0.2.105-local.6 — 2026-12-18
 
 Third-pass targeted fixes on 0.2.105-local.5. Upstream version unchanged.

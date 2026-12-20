@@ -4378,7 +4378,7 @@ const nextLapse = (w, now) => {
   }
   return at ? { at, left } : null
 }
-const parseAccountContext = (ctx, wallets) => {
+const parseAccountContext = (ctx, wallets, now = Date.now()) => {
   const data = unwrap(ctx)
   const q = data.quota && typeof data.quota === "object" && !Array.isArray(data.quota) ? data.quota : null
   const out = {}
@@ -4401,12 +4401,19 @@ const parseAccountContext = (ctx, wallets) => {
       if (!out.windows && exceeded) out.windows = [{ name: "Credits", used: 100, display: "no credits left" }]
       // what is left with no total is a wallet's balance, with no share
       // made up (magpie's balance window), and the batch that ends first
-      // on it: when, and how much of what is left goes then (plugins#1784)
+      // on it: when, and how much of what is left goes then (plugins#1784).
+      // magpie's expiring() has no share for a balance-only window (no
+      // limit to take a part of): it treats any runsOutAt/runsOut there as
+      // the whole balance lapsing. Only report the soonest batch when it
+      // really covers everything left; a smaller batch lapsing soon (for
+      // example 0.0284 of 4.878 credits) would otherwise inflate pace
+      // (~12 instead of the default ~0.6) and over-prioritise the account.
       if (!out.windows) {
-        const next = wallets ? nextLapse(wallets, Date.now()) : null
+        const next = wallets ? nextLapse(wallets, now) : null
+        const whole = next && next.left + 1e-9 >= remaining ? next : null
         out.windows = [{
           name: "Credits", balance: remaining, unit: "credits", display: `${num(remaining)} credits`,
-          ...(next ? { runsOutAt: new Date(next.at).toISOString(), runsOut: Math.min(remaining, next.left) } : {}),
+          ...(whole ? { runsOutAt: new Date(whole.at).toISOString(), runsOut: Math.min(remaining, whole.left) } : {}),
         }]
       }
     }
@@ -6062,4 +6069,4 @@ export async function QwenWorkEnterpriseAuthPlugin({ client }) {
 export const protocol = { makePlugin, deviceSignIn, openapi, siteOf }
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, campaignMachine, runtimeSpawnSpec, RUNTIMES, campaignPage, campaignTarget, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, lingmaModel, LINGMA_MODELS, LINGMA_PUBLIC_MODELS, QODER_PUBLIC_MODELS, publicModelFor, limitContext, contextTagOf, nameWithId, limitOf, normalizeLimitAndTag, publicModelTable, modelEnabled, freeOf, rateOf, windowsOf, windowFor, parseUsage, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady, servedModelFor, errorResponse, opened, runtimeModel, configModel, QWENWORK_MODELS, QWENWORK_PUBLIC_MODELS, retryAfterSeconds, sseIdleMs }
+export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, campaignMachine, runtimeSpawnSpec, RUNTIMES, campaignPage, campaignTarget, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, lingmaModel, LINGMA_MODELS, LINGMA_PUBLIC_MODELS, QODER_PUBLIC_MODELS, publicModelFor, limitContext, contextTagOf, nameWithId, limitOf, normalizeLimitAndTag, publicModelTable, modelEnabled, freeOf, rateOf, windowsOf, windowFor, parseUsage, nextLapse, parseAccountContext, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady, servedModelFor, errorResponse, opened, runtimeModel, configModel, QWENWORK_MODELS, QWENWORK_PUBLIC_MODELS, retryAfterSeconds, sseIdleMs }
