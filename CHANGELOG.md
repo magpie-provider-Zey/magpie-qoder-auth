@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.2.105-local.8 — 2026-12-23
+
+- **Renewal lock failures** (`index.mjs`): `inLock` rethrows a lock error raised before `fn` runs instead of calling `fn(undefined)`, so a host whose renewal lock could not be taken does not spend a one-time refresh token outside the lock. Hosts without `auth.lock` and older lock stubs that return without calling `fn` keep the unlocked path.
+- **OpenCode 2 adapter** (`opencode2.mjs`): `wrapFetch` keeps `init.method`, `init.body` and the rest of `init` (including `init.signal`) on a `Request` input, reads the Request body only when `init.body` is absent and the effective method is not GET/HEAD, and falls back to the Request signal.
+- **Empty personal catalog** (`index.mjs`): confirmed the empty live catalog fallback lists the declared static models with display names for Qoder and Qoder CN and Lingma; added tests. The `queueCount` "ahead" wording was present in the repo and was left unchanged.
+- **Check-in environment fallback** (`index.mjs`): daily check-in tries the account's remembered native environment first, then the site default (Qoder `3`, Qoder CN `0`), then `4`/`3`/`0`/`5`, capped at 4 environments and 8 campaign requests. A working environment (claimed or already claimed today) is remembered per site and uid in `~/.cache/magpie/qoder-checkin-env.json` (atomic write, mode 0600) and later check-ins try it first; device identity still comes from Qoder's `runtime-info`. New tests cover the fallback, persistence and direct hit.
+
 ## 0.2.105-local.7 — 2026-12-21
 
 QwenWork balance window: only report `runsOutAt` / `runsOut` when the soonest lapsing wallet batch covers the whole remaining balance. A smaller soon-lapsing batch on a balance-only window (no total, so magpie's pace `expiring()` treats any `runsOutAt` as the whole balance lapsing) inflated QwenWork's pace to ~12 for 0.0284 of 4.878 credits; now the window keeps the balance display without expiry fields and pace falls back to the default ~0.6. `nextLapse` and `parseAccountContext` are exported through `_internal` with an injectable `now`; new `tests/qwenwork-quota.test.mjs` covers partial vs whole batches, multiple batches, expired/empty batches and total-based windows.

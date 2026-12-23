@@ -49,10 +49,10 @@
 // and an account with none is served as before.
 import { createCipheriv, createDecipheriv, createHash, publicEncrypt, randomBytes, randomUUID, constants } from "node:crypto"
 import { execFile } from "node:child_process"
-import { readFile, readdir, stat } from "node:fs/promises"
+import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises"
 import { STATUS_CODES } from "node:http"
 import { homedir, hostname } from "node:os"
-import { join, resolve, win32 } from "node:path"
+import { dirname, join, resolve, win32 } from "node:path"
 import { domainToASCII } from "node:url"
 import { redactText } from "./src/redact.mjs"
 import { createAccountGate } from "./src/pacing.mjs"
@@ -3814,6 +3814,14 @@ async function fetchEnterpriseQuota(site, cred, token) {
 // (POST …/{id}/claim), as Qoder's client does, on the device token.
 const CAMPAIGNS = "/sash/api/v1/me/campaigns"
 const CAMPAIGN_MACHINE_TTL = 60 * 60 * 1000 // Qoder's desktop client renews its native identity hourly
+// A personal account's daily credits can be bound to another native
+// environment than the site's default (international 3, Qoder CN 0). When
+// the campaigns list has no credit for this environment, check the others
+// in this order and remember the one that worked for the account.
+const CHECKIN_ENV_ORDER = ["4", "3", "0", "5"]
+const CHECKIN_ENV_MAX = 4
+const CHECKIN_CALL_MAX = 8 // environment probes plus at most one claim
+const CHECKIN_ENV_FILE = "qoder-checkin-env.json"
 
 // campaignRuntime uses Qoder's own native device identity helper, installed
 // by its desktop client or cached by its CLI. A made-up token (including the
@@ -3970,10 +3978,10 @@ function runtimeSpawnSpec(file, args, platform = process.platform, env = process
 // Read the SDK identity as Qoder does: environment 3 is international, 0
 // Qoder CN; on Windows and macOS the uid goes over stdin, never into the
 // command line.
-async function campaignMachine(uid, runtime = RUNTIMES.qoder, platform = process.platform) {
+async function campaignMachine(uid, runtime = RUNTIMES.qoder, platform = process.platform, environment = runtime.environment) {
   if (!uid) throw new Error("Qoder check-in: device identity needs the account uid; sign in again")
   const file = await campaignRuntime({ runtime, platform })
-  const args = platform === "linux" ? [runtime.environment] : [runtime.environment, "--account-stdin"]
+  const args = platform === "linux" ? [environment] : [environment, "--account-stdin"]
   const spec = runtimeSpawnSpec(file, args, platform)
   const text = await new Promise((resolve, reject) => {
     const child = execFile(spec.file, spec.args, { timeout: 20_000, windowsHide: true, maxBuffer: 1 << 20, ...spec.options }, (err, out) => {
@@ -4004,6 +4012,59 @@ async function campaignMachine(uid, runtime = RUNTIMES.qoder, platform = process
   } catch {
     throw new Error(`${runtime.name} check-in: invalid device identity from ${runtime.name}; restart or update ${runtime.name}`)
   }
+}
+
+// checkinEnvFile is where each account's working native environment is
+// remembered, under magpie's cache (never its config).
+const checkinEnvFile = () => join(homedir(), ".cache", "magpie", CHECKIN_ENV_FILE)
+
+async function checkinEnvLoad() {
+  try {
+    const parsed = JSON.parse(await readFile(checkinEnvFile(), "utf8"))
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+async function checkinEnvOf(siteId, uid) {
+  if (!siteId || !uid) return undefined
+  const all = await checkinEnvLoad()
+  const siteEnvs = all[siteId]
+  const value = siteEnvs && typeof siteEnvs === "object" && !Array.isArray(siteEnvs) ? siteEnvs[uid] : undefined
+  return typeof value === "string" && /^\d+$/.test(value) ? value : undefined
+}
+
+async function checkinEnvRemember(siteId, uid, environment) {
+  if (!siteId || !uid || !environment) return false
+  const file = checkinEnvFile()
+  const all = await checkinEnvLoad()
+  const siteEnvs = all[siteId] && typeof all[siteId] === "object" && !Array.isArray(all[siteId]) ? all[siteId] : {}
+  if (siteEnvs[uid] === environment) return true
+  const next = { ...all, [siteId]: { ...siteEnvs, [uid]: environment } }
+  try {
+    await mkdir(dirname(file), { recursive: true })
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+    await writeFile(tmp, JSON.stringify(next, null, 1), { encoding: "utf8", mode: 0o600 })
+    await rename(tmp, file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// checkinEnvCandidates is the remembered environment first, then the
+// site's own default, then the fallback order, at most CHECKIN_ENV_MAX.
+function checkinEnvCandidates(runtime, remembered) {
+  const out = []
+  const add = (v) => {
+    const e = String(v ?? "").trim()
+    if (/^\d+$/.test(e) && !out.includes(e)) out.push(e)
+  }
+  if (remembered) add(remembered)
+  add(runtime.environment)
+  for (const e of CHECKIN_ENV_ORDER) add(e)
+  return out.slice(0, Math.max(1, CHECKIN_ENV_MAX))
 }
 
 // campaignPage: url is the site's campaigns page or a claim under it, which
@@ -4576,19 +4637,20 @@ const makePlugin = (site) => async (input) => {
   // after an hour, and leave a failed read available for the next attempt.
   const runtime = RUNTIMES[ID]
   const campaignMachines = new Map()
-  const machineForCampaign = async (uid) => {
+  const machineForCampaign = async (uid, environment = runtime.environment) => {
+    const key = `${uid}\0${environment}`
     const now = Date.now()
-    let entry = campaignMachines.get(uid)
+    let entry = campaignMachines.get(key)
     if (!entry || now - entry.at >= CAMPAIGN_MACHINE_TTL) {
-      entry = { at: now, promise: campaignMachine(uid, runtime) }
-      campaignMachines.set(uid, entry)
+      entry = { at: now, promise: campaignMachine(uid, runtime, process.platform, environment) }
+      campaignMachines.set(key, entry)
     }
     try {
       const got = await entry.promise
-      if (campaignMachines.get(uid) === entry) readIdentities.set(uid, { at: entry.at, headers: got })
+      if (campaignMachines.get(key) === entry) readIdentities.set(uid, { at: entry.at, headers: got, environment })
       return got
     } catch (e) {
-      if (campaignMachines.get(uid) === entry) campaignMachines.delete(uid)
+      if (campaignMachines.get(key) === entry) campaignMachines.delete(key)
       throw e
     }
   }
@@ -4604,16 +4666,16 @@ const makePlugin = (site) => async (input) => {
     const now = Date.now()
     if (now - (known.tried ?? known.at) >= CAMPAIGN_MACHINE_TTL) {
       known.tried = now
-      machineForCampaign(uid).catch(() => {})
+      machineForCampaign(uid, known.environment ?? runtime.environment).catch(() => {})
     }
     return known.headers
   }
   // campaignIdentity: the headers a campaigns request carries, and why
   // there are none where the site goes on without them (Qoder CN).
-  const campaignIdentity = async (uid) => {
-    if (runtime.required) return { machine: await machineForCampaign(uid) }
+  const campaignIdentity = async (uid, environment = runtime.environment) => {
+    if (runtime.required) return { machine: await machineForCampaign(uid, environment) }
     try {
-      return { machine: await machineForCampaign(uid) }
+      return { machine: await machineForCampaign(uid, environment) }
     } catch (e) {
       return { machine: {}, unread: e }
     }
@@ -4656,8 +4718,11 @@ const makePlugin = (site) => async (input) => {
   // auth.refresh (below) is called holding it and waits on the lock above,
   // so a request holding that one while it waited on magpie's would wait
   // forever. Without it (OpenCode, a magpie before it, whose client answers
-  // a method it lacks with a stub that never calls fn, or a lock that
-  // failed before fn ran) fn runs as before, with nothing held.
+  // a method it lacks with a stub that never calls fn) fn runs as before,
+  // with nothing held. A lock that throws after fn ran rethrows fn's error;
+  // one that throws before fn ran (the lock couldn't be taken) rethrows the
+  // lock error and does not renew outside it, so a one-time refresh token
+  // another host may be spending isn't spent twice.
   const inLock = async (fn) => {
     const take = client?.auth?.lock
     if (typeof take !== "function") return fn(undefined)
@@ -4670,6 +4735,7 @@ const makePlugin = (site) => async (input) => {
       })
     } catch (e) {
       if (ran) throw e
+      throw Object.assign(new Error(`${site.name} renewal lock not taken (${redactText(e?.message ?? e)}); not renewed this time, the sign-in is kept`), { locked: true, cause: e })
     }
     return ran ? out : fn(undefined)
   }
@@ -5156,7 +5222,9 @@ const makePlugin = (site) => async (input) => {
 
   // checkin claims the daily credits through the same campaigns page as
   // Qoder's client. A campaign already claimed is done; one not available
-  // is inactive, never an error that magpie would retry all day.
+  // is inactive, never an error that magpie would retry all day. When the
+  // account's current environment offers no campaign, try the other native
+  // environments in turn (and remember the one that worked).
   const checkin = async (getAuth) => {
     let cred
     try {
@@ -5168,44 +5236,89 @@ const makePlugin = (site) => async (input) => {
     const base = campaignTarget(site, siteOf(site, cred), site.openapi + CAMPAIGNS)
     if (!base) return { outcome: "inactive", message: "no campaigns page for this account" }
     try {
-      const { machine, unread } = await campaignIdentity(cred.uid)
+      const remembered = await checkinEnvOf(ID, cred.uid)
+      const environments = checkinEnvCandidates(runtime, remembered)
       // A PAT account has no device token: the campaigns pages take the job
       // token the exchange gave, as the usage endpoint does. A live Qoder CN
       // PAT account answered 200 to the list and CLAIMED to a claim, so the
       // check-in works there as it does on a device-token account. That path
       // has no second token to rotate, so a refusal is the answer.
       const patToken = cred.patAuth && !cred.deviceToken ? cred.access : ""
-      const call = async (url, method, body) => {
-        let res = await campaignCall(url, method, body, patToken || cred.deviceToken, machine)
-        if (patToken) return res
-        if (res.status === 401 || res.status === 403) {
-          const token = await deviceToken(getAuth, cred.deviceToken)
-          const current = latest(await getAuth())
-          cred = { ...current, deviceToken: token }
-          res = await campaignCall(url, method, body, token, machine)
-        }
-        return res
-      }
-      const listRes = await call(base, "GET")
-      let list = {}
-      let listRaw = ""
-      try {
-        listRaw = await listRes.text()
-        list = JSON.parse(listRaw) ?? {}
-      } catch {
-        return { outcome: "failed", message: `campaigns: unreadable reply ${listRaw.trim().slice(0, 120) || "(empty)"}` }
-      }
-      if (listRes.status !== 200) return { outcome: "failed", message: `campaigns: HTTP ${listRes.status}` }
-      const now = Date.now()
+      let calls = 0
+      let unread
+      let campaigns = []
+      let now = Date.now()
       const active = (c) => (at(c.startAt) ?? -Infinity) <= now && now < (at(c.endAt) ?? Infinity)
-      const campaigns = (Array.isArray(list.campaigns) ? list.campaigns : []).filter((x) => x?.actionType === "CLAIM_BENEFIT")
-      const campaign = campaigns.find((x) => x.claimStatus === "CLAIMABLE")
-      if (!campaign) {
-        const done = campaigns.find((x) => x.claimStatus === "CLAIMED" && active(x))
-        if (done) {
-          const amount = Number(done.benefit?.amount)
-          return { outcome: "done", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), ...askAgain(nextOpens(done)) }
+      for (const environment of environments) {
+        const identity = await campaignIdentity(cred.uid, environment)
+        const machine = identity.machine
+        unread = identity.unread
+        const call = async (url, method, body) => {
+          if (calls >= CHECKIN_CALL_MAX) return undefined
+          calls++
+          let res = await campaignCall(url, method, body, patToken || cred.deviceToken, machine)
+          if (patToken) return res
+          if (res.status === 401 || res.status === 403) {
+            const token = await deviceToken(getAuth, cred.deviceToken)
+            const current = latest(await getAuth())
+            cred = { ...current, deviceToken: token }
+            if (calls >= CHECKIN_CALL_MAX) return undefined
+            calls++
+            res = await campaignCall(url, method, body, token, machine)
+          }
+          return res
         }
+        const listRes = await call(base, "GET")
+        if (!listRes) break
+        let list = {}
+        let listRaw = ""
+        try {
+          listRaw = await listRes.text()
+          list = JSON.parse(listRaw) ?? {}
+        } catch {
+          return { outcome: "failed", message: `campaigns: unreadable reply ${listRaw.trim().slice(0, 120) || "(empty)"}` }
+        }
+        if (listRes.status !== 200) return { outcome: "failed", message: `campaigns: HTTP ${listRes.status}` }
+        now = Date.now()
+        campaigns = (Array.isArray(list.campaigns) ? list.campaigns : []).filter((x) => x?.actionType === "CLAIM_BENEFIT")
+        const campaign = campaigns.find((x) => x.claimStatus === "CLAIMABLE")
+        if (!campaign) {
+          const done = campaigns.find((x) => x.claimStatus === "CLAIMED" && active(x))
+          if (done) {
+            await checkinEnvRemember(ID, cred.uid, environment)
+            const amount = Number(done.benefit?.amount)
+            return { outcome: "done", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), ...askAgain(nextOpens(done)) }
+          }
+          // No daily credits listed under this environment: another
+          // environment may hold this account's device registration. A list
+          // that names campaigns (not yet open, ended) is answered as before
+          // without probing; without a device identity there is nothing to
+          // vary, so no more probes either.
+          if (campaigns.length === 0 && machine && Object.keys(machine).length) continue
+          break
+        }
+        await checkinEnvRemember(ID, cred.uid, environment)
+        const claimRes = await call(base.replace(/\/$/, "") + "/" + encodeURIComponent(campaign.campaignId) + "/claim", "POST", "{}")
+        if (!claimRes) return { outcome: "failed", message: "claim: request limit reached" }
+        let claim = {}
+        let claimRaw = ""
+        try {
+          claimRaw = await claimRes.text()
+          claim = JSON.parse(claimRaw) ?? {}
+        } catch {
+          return { outcome: "failed", message: `claim: unreadable reply ${claimRaw.trim().slice(0, 120) || "(empty)"}` }
+        }
+        const said = claim?.status ?? claim?.data?.status
+        if (claimRes.status !== 200) return { outcome: "failed", message: `claim: HTTP ${claimRes.status}` }
+        if (said === "CLAIMED") {
+          const amount = Number(claim?.benefit?.amount ?? claim?.data?.benefit?.amount ?? campaign.benefit?.amount)
+          return { outcome: "claimed", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), ...askAgain(nextOpens(campaign)) }
+        }
+        return { outcome: "failed", message: `claim: ${said || "unknown answer"}` }
+      }
+      // no environment offered a claimable campaign: same reasons as before,
+      // using the last list seen
+      if (campaigns.length) {
         // the next day's credits open at a time the list says: ask then,
         // not half an hour later. A free account is listed the campaign and
         // never offered it (plugins#1926, onezion12344: "today's credits
@@ -5213,43 +5326,25 @@ const makePlugin = (site) => async (input) => {
         // campaign listed is still to start, the plan is the reason. One
         // yet to start (before 10:00 Beijing) is waited for whatever the
         // plan: a Qoder CN membership card may read as free.
-        if (campaigns.length) {
-          const next = Math.min(...campaigns.flatMap((c) => [at(c.startAt), nextOpens(c)]).filter((t) => t > now))
-          const notYet = { outcome: "failed", message: "campaigns: today's credits aren't offered yet", ...askAgain(next) }
-          if (campaigns.some((c) => at(c.startAt) > now)) return notYet
-          return (await onFreePlan(getAuth, cred)) ? { outcome: "ineligible", message: freeNoCredits(site) } : notYet
-        }
-        // Asked without Qoder CN's identity and offered nothing: what an
-        // international list says to a request without one, so say why
-        // (no Qoder CN on this machine) or ask again (it didn't answer).
-        // A free account gets none on any device since 2026-11-19
-        // (plugins#1926), so that is said instead, and when the helper
-        // couldn't be read too: no identity would bring them.
-        if (unread instanceof RuntimeMissing) return unclaimed(getAuth, cred, "ineligible", unread.message)
-        if (unread) return unclaimed(getAuth, cred, "failed", unread.message)
-        // Asked with this machine's own identity and still offered nothing:
-        // Qoder decides per device (plugins#304, a Linux CLI identity was
-        // offered none while the same account's desktop identity was), so
-        // say that much, and where the credits can still be claimed, unless
-        // the account is free.
-        return unclaimed(getAuth, cred, "inactive", noCampaign(site.name))
+        const next = Math.min(...campaigns.flatMap((c) => [at(c.startAt), nextOpens(c)]).filter((t) => t > now))
+        const notYet = { outcome: "failed", message: "campaigns: today's credits aren't offered yet", ...askAgain(next) }
+        if (campaigns.some((c) => at(c.startAt) > now)) return notYet
+        return (await onFreePlan(getAuth, cred)) ? { outcome: "ineligible", message: freeNoCredits(site) } : notYet
       }
-      const claimRes = await call(base.replace(/\/$/, "") + "/" + encodeURIComponent(campaign.campaignId) + "/claim", "POST", "{}")
-      let claim = {}
-      let claimRaw = ""
-      try {
-        claimRaw = await claimRes.text()
-        claim = JSON.parse(claimRaw) ?? {}
-      } catch {
-        return { outcome: "failed", message: `claim: unreadable reply ${claimRaw.trim().slice(0, 120) || "(empty)"}` }
-      }
-      const said = claim?.status ?? claim?.data?.status
-      if (claimRes.status !== 200) return { outcome: "failed", message: `claim: HTTP ${claimRes.status}` }
-      if (said === "CLAIMED") {
-        const amount = Number(claim?.benefit?.amount ?? claim?.data?.benefit?.amount ?? campaign.benefit?.amount)
-        return { outcome: "claimed", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), ...askAgain(nextOpens(campaign)) }
-      }
-      return { outcome: "failed", message: `claim: ${said || "unknown answer"}` }
+      // Asked without Qoder CN's identity and offered nothing: what an
+      // international list says to a request without one, so say why
+      // (no Qoder CN on this machine) or ask again (it didn't answer).
+      // A free account gets none on any device since 2026-11-19
+      // (plugins#1926), so that is said instead, and when the helper
+      // couldn't be read too: no identity would bring them.
+      if (unread instanceof RuntimeMissing) return unclaimed(getAuth, cred, "ineligible", unread.message)
+      if (unread) return unclaimed(getAuth, cred, "failed", unread.message)
+      // Asked with this machine's own identity and still offered nothing:
+      // Qoder decides per device (plugins#304, a Linux CLI identity was
+      // offered none while the same account's desktop identity was), so
+      // say that much, and where the credits can still be claimed, unless
+      // the account is free.
+      return unclaimed(getAuth, cred, "inactive", noCampaign(site.name))
     } catch (e) {
       // no Qoder on this machine: an answer for the day, not a failure
       // magpie would ask again every 30 minutes (plugins#304); on a free
@@ -6069,4 +6164,4 @@ export async function QwenWorkEnterpriseAuthPlugin({ client }) {
 export const protocol = { makePlugin, deviceSignIn, openapi, siteOf }
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, campaignMachine, runtimeSpawnSpec, RUNTIMES, campaignPage, campaignTarget, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, lingmaModel, LINGMA_MODELS, LINGMA_PUBLIC_MODELS, QODER_PUBLIC_MODELS, publicModelFor, limitContext, contextTagOf, nameWithId, limitOf, normalizeLimitAndTag, publicModelTable, modelEnabled, freeOf, rateOf, windowsOf, windowFor, parseUsage, nextLapse, parseAccountContext, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady, servedModelFor, errorResponse, opened, runtimeModel, configModel, QWENWORK_MODELS, QWENWORK_PUBLIC_MODELS, retryAfterSeconds, sseIdleMs }
+export const _internal = { settleMs: SETTLE_MS, spentOf, OUTPUT_CAPS, LEARNED_CAPS, outputCap, fetchListing, accountIdentity, deviceRefreshBody, qwenworkClientHeaders, freeView, maskPhone, phoneLabelOf, realEmailOf, orgOf, teamOf, cardNameOf, chatHeaders, machineOS, machineHostname, cosyHeaders, typedUnions, Splitter, campaignRuntime, campaignMachine, runtimeSpawnSpec, RUNTIMES, campaignPage, campaignTarget, checkinEnvFile, checkinEnvCandidates, CHECKIN_ENV_ORDER, CHECKIN_ENV_MAX, CHECKIN_CALL_MAX, vpcInstance, vpcSite, dedicatedOrigin, dedicatedHost, dedicatedSite, lingmaRoots, lingmaDecode, lingmaSite, lingmaHeaders, lingmaModel, LINGMA_MODELS, LINGMA_PUBLIC_MODELS, QODER_PUBLIC_MODELS, publicModelFor, limitContext, contextTagOf, nameWithId, limitOf, normalizeLimitAndTag, publicModelTable, modelEnabled, freeOf, rateOf, windowsOf, windowFor, parseUsage, nextLapse, parseAccountContext, packageTitle, gfmt, when, failure, modelInfo, qoderBody, formatted, formatLine, formatAnswer, FORMAT_TOOL, answer, asAgentSDK, harnessComma, neutralKimi, nameAlone, qoderMessages, kimiModel, cacheMarked, sessionOf, namedSession, taskOf, TASKS, TASK_MAX, TASK_IDLE, SESSION, SITES, decodeBody, events, QUEUE, queueState, queueReady, servedModelFor, errorResponse, opened, runtimeModel, configModel, QWENWORK_MODELS, QWENWORK_PUBLIC_MODELS, retryAfterSeconds, sseIdleMs }

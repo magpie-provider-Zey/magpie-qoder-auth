@@ -149,6 +149,7 @@
 - 每日 100 Credits 的窗口是北京时间 10:00 到次日 09:59；每个能判断窗口的返回值都带 `until`（下一期开启时间 + 1 分钟），magpie 到点再查。
 - 国际站签到需要 Qoder 原生设备身份（`Cosy-MachineToken`、`Cosy-MachineType`，有 `Cosy-MachineCode` 时一并带上），从 Qoder 桌面端或 Qoder CLI 的 `runtime-info` 读取，内存缓存 1 小时；找不到 helper 时当天返回 `ineligible` 并提示安装 Qoder 或设置 `QODER_RUNTIME_INFO`。插件不会伪造设备身份。
 - Qoder CN 使用自己的 `runtime-info`（环境 `0`）；可用 `QODERCN_RUNTIME_INFO` 指定路径。没有设备身份时仍按原方式请求。
+- 默认环境（国际站 `3`、Qoder CN `0`）的列表里没有可领取的每日额度时，签到按 `4`、`3`、`0`、`5` 依次换环境重试（最多 4 个环境、8 次活动请求）；成功过的环境按站点与 uid 记在 `~/.cache/magpie/qoder-checkin-env.json`，下次先试它，设备身份仍取自 `runtime-info`。
 - 免费（体验版，`personal_standard`）账号不获得每日额度；签到读不到可领活动且套餐是 `personal_standard` 时返回 `ineligible` 并给出说明链接。
 - 签到开关在 magpie 的插件选项里；没有其它后台任务。
 

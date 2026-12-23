@@ -471,6 +471,30 @@ test("Qoder empty live catalog falls back to the static config list, never {}", 
   assert.equal(out.sonus.tag, "180K")
 })
 
+test("empty personal catalog lists the declared models with display names", async (t) => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ app: [], chat: [] }), { status: 200, headers: { "content-type": "application/json" } })
+  t.after(() => {
+    globalThis.fetch = original
+  })
+  for (const [Plugin, id] of [[QoderAuthPlugin, "qoder"], [QoderCNAuthPlugin, "qoder-cn"]]) {
+    const plugin = await Plugin({ client: clientStub() })
+    const auth = { ...qwenAuth(), uid: `u-${id}`, machineId: `m-${id}`, orgId: "" }
+    const out = await plugin.provider.models({ models: {} }, { auth })
+    const keys = Object.keys(out)
+    assert.ok(keys.length > 0, `${id} lists declared models on an empty catalog`)
+    for (const key of keys) {
+      const m = out[key]
+      assert.ok(typeof m.name === "string" && m.name.trim(), `${id}/${key} has a display name`)
+      assert.equal(nameWithId(m.name, key), m.name, `${id}/${key} name carries its id`)
+    }
+    assert.equal(out.ultimate.name, "Ultimate")
+  }
+  assert.equal(lingmaModel({ key: "qmodel_latest" }).name, "Qwen3.7-Max", "a declared Lingma model without a name keeps its display name")
+  assert.equal(lingmaModel({ key: "mystery", name: "" }).name, "mystery", "an unnamed Lingma model falls back to its key")
+})
+
 test("QwenWork all-disabled catalog keeps the disable constraint and refuses disabled models", async (t) => {
   const original = globalThis.fetch
   let chatCalls = 0

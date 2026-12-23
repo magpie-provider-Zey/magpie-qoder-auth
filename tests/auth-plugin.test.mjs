@@ -353,3 +353,57 @@ test("SSE idle timeout surfaces as 504 stream_idle_timeout before the answer sta
   assert.equal(body.error.code, "stream_idle_timeout")
   assert.match(body.error.message, /SSE 空闲超时/)
 })
+
+test("a renewal lock that fails before fn does not refresh outside the lock", async (t) => {
+  withFastGate(t)
+  let refreshCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/deviceToken/refresh")) {
+      refreshCalls += 1
+      return jsonResponse({ token: "access-token-2", refresh_token: "refresh-token-2", expires_in: 3600 })
+    }
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const client = {
+    auth: {
+      async lock() {
+        throw new Error("busy")
+      },
+      async set() {},
+    },
+    app: { async log() {} },
+  }
+  const plugin = await QwenWorkAuthPlugin({ client })
+  const res = await callChat(plugin, qwenAuth({ expires: Date.now() - 1000 }))
+  assert.equal(res.status, 502)
+  assert.equal(refreshCalls, 0, "a lock that threw before fn ran must not spend the refresh token without it")
+  const body = await res.json()
+  assert.match(body.error.message, /renewal lock not taken/)
+})
+
+test("a host without auth.lock still renews and answers the request", async (t) => {
+  withFastGate(t)
+  let refreshCalls = 0
+  let chatCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      chatCalls += 1
+      return chatResponse()
+    }
+    if (url.includes("/deviceToken/refresh")) {
+      refreshCalls += 1
+      return jsonResponse({ token: "access-token-2", refresh_token: "refresh-token-2", expires_in: 3600 })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const saved = []
+  const client = { auth: { async set(arg) { saved.push(arg) } }, app: { async log() {} } }
+  const plugin = await QwenWorkAuthPlugin({ client })
+  const res = await callChat(plugin, qwenAuth({ expires: Date.now() - 1000 }))
+  assert.equal(res.status, 200)
+  assert.equal(refreshCalls, 1)
+  assert.equal(chatCalls, 1)
+  assert.equal(saved.length, 1)
+})
