@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.2.105-local.9 — 2026-12-24 近 1M 上下文不再显示 1000K
+
+- **999,500–999,999 按 1M 显示** (`index.mjs`): `contextTagOf` / `limitContext` 把四舍五入到 1,000K 的真实窗口（QwenWork 的 Kimi K3.2 Flash 为 999,963）归一到 1,000,000，不再写 `1000K` tag（1M 徽章由前端画）；旧的 `1000K` 持久化 tag 会被清掉，其他 tag 文字保留；真实值仍留在 model 上供 `windowFor` 用。999,499 及以下照旧写 K tag（`999K`）。
+- 测试：`tests/catalog-capabilities.test.mjs` 新增该边界用例；`node --test` 105/105、`node scripts/check.mjs` CHECK_OK。
+
 ## 0.2.105-local.8 — 2026-12-23
 
 - **Renewal lock failures** (`index.mjs`): `inLock` rethrows a lock error raised before `fn` runs instead of calling `fn(undefined)`, so a host whose renewal lock could not be taken does not spend a one-time refresh token outside the lock. Hosts without `auth.lock` and older lock stubs that return without calling `fn` keep the unlocked path.

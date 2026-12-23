@@ -1063,6 +1063,11 @@ function windowsOf(raw) {
 
 // ---- display limits and tags ---------------------------------------------------
 const CONTEXT_1M = 1_000_000
+// A real window that rounds to 1,000K (999,500..999,999, which QwenWork's
+// Kimi K3.2 Flash reports as 999,963) is a 1M window shown as "1000K" by the
+// K tag: it is normalized to 1,000,000 for display, as anything above 1M is.
+const NEAR_1M = CONTEXT_1M - 500
+const atLeast1M = (v) => v >= NEAR_1M
 const TAG_CHARS = 16
 const isPlainObject = (v) => !!v && typeof v === "object" && !Array.isArray(v)
 const positiveNumber = (v) => {
@@ -1091,18 +1096,19 @@ const truncTag = (s) =>
 function limitContext(n) {
   const v = Number(n)
   if (!Number.isFinite(v) || v <= 0) return 0
-  return v >= CONTEXT_1M ? CONTEXT_1M : Math.round(v)
+  return atLeast1M(v) ? CONTEXT_1M : Math.round(v)
 }
 // contextTagOf is the model tag (m.tag, at most 16 code points): the K value
 // of a real context under 1M (259K, 400K, 116K, 40K), merged with any tag the
 // model already had ("180K · fast") without losing it; none for 1M or unknown.
-// A real context at or above 1M drops an old leading K tag while keeping any
-// other tag text (180K -> "", "180K · fast" -> "fast").
+// A real context at or above 1M (or one that rounds to 1,000K) drops an old
+// leading K tag while keeping any other tag text (180K -> "", "180K · fast"
+// -> "fast").
 function contextTagOf(n, existing = "") {
   const v = Number(n)
   const prev = truncTag(existing)
   if (!Number.isFinite(v) || v <= 0) return prev
-  if (v >= CONTEXT_1M) {
+  if (atLeast1M(v)) {
     const old = /^(\d+(?:\.\d+)?K)(?:\s*·\s*(.*))?$/.exec(prev)
     return truncTag(old ? (old[2] ?? "") : prev)
   }

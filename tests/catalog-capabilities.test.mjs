@@ -321,6 +321,29 @@ test("1M models normalize display limit.context to 1,000,000 while keeping real 
   assert.equal(limitContext(259_000), 259_000)
 })
 
+test("a context that would round to 1000K (999,500..999,999) is a 1M window: no 1000K tag", () => {
+  // QwenWork's Kimi K3.2 Flash lists 999,963 tokens
+  const m = modelInfo({ key: "kimi-k3.2-flash", display_name: "Kimi-K3.2-Flash", max_input_tokens: 999_963 }, SITES.qwenwork)
+  assert.equal(m.context, 999_963)
+  assert.equal(m.tag, undefined)
+  assert.deepEqual(configModel(m).limit, { context: 1_000_000 })
+  assert.equal(configModel(m).tag, undefined)
+  const rt = runtimeModel(SITES.qwenwork, { id: "kimi-k3.2-flash", name: "Kimi-K3.2-Flash", context: 999_963 })
+  assert.equal(rt.tag, undefined)
+  assert.equal(rt.limit.context, 1_000_000)
+  assert.equal(limitContext(999_963), 1_000_000)
+  assert.equal(limitContext(999_500), 1_000_000)
+  assert.equal(limitContext(999_499), 999_499)
+  assert.equal(contextTagOf(999_963), "")
+  assert.equal(contextTagOf(999_963, "fast"), "fast")
+  assert.equal(contextTagOf(999_963, "1000K"), "")
+  assert.equal(contextTagOf(999_499), "999K")
+  // a persisted 1000K tag on a near-1M context is dropped, not kept
+  const kept = normalizeLimitAndTag({ name: "Kimi-K3.2-Flash", tag: "1000K", limit: { context: 999_963 } }, 999_963)
+  assert.equal(kept.tag, undefined)
+  assert.deepEqual(kept.limit, { context: 1_000_000 })
+})
+
 test("sub-1M contexts keep real limit.context and carry K tags", () => {
   const cases = [
     [259000, "259K"],
