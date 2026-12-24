@@ -59,6 +59,7 @@ for (const file of srcFiles) {
 // 3. local patch markers (keep in sync with reapply.ps1 / manifest-snippet.json)
 const markers = [
   ["index.mjs", "function servedModelFor("],
+  ["index.mjs", "x-magpie-error-model"],
   ["index.mjs", 'QODER_SSE_IDLE_MS'],
   ["index.mjs", "function retryAfterSeconds("],
   ["index.mjs", "LAPSED_TEXT"],

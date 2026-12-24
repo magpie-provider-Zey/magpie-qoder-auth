@@ -297,7 +297,23 @@ test("answer emits an error frame and calls onDone after the answer began", asyn
   const text = await out.text()
   assert.match(text, /"error"/)
   assert.match(text, /upstream died/)
+  assert.match(text, /"model":"flash"/)
   assert.equal(done, 1)
+})
+
+test("answer errors before the first chunk name the model in header, body and message", async () => {
+  const m = { key: "deepseek-flash", id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" }
+  async function* failing() {
+    yield { error: { status: 502, message: "upstream died", code: 502 } }
+  }
+  const it = failing()
+  const first = await it.next()
+  const out = await answer({ it, first }, { model: "deepseek-flash", stream: false }, "deepseek-flash", m)
+  assert.equal(out.status, 502)
+  assert.equal(out.headers.get("x-magpie-error-model"), "deepseek-flash")
+  const body = await out.json()
+  assert.equal(body.error.model, "deepseek-flash")
+  assert.match(body.error.message, /模型 deepseek-flash/)
 })
 
 test("answer calls onDone exactly once for JSON", async () => {

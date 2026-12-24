@@ -113,8 +113,18 @@ tested.
   renews once; if renewal fails/returns nothing, the response is 401 with
   `X-Magpie-Sign-In: expired`. Non-lapsed 403 returns
   `type: "forbidden"`, preserves code, and never refreshes.
-- **Errors**: 402 → `insufficient_quota`; 404 → `model_unavailable`;
-  429/Retry-After parsed and echoed; messages pass through `redactText`.
+- **Errors**: 402 (HTTP 402 or body `code: "402"`, including QwenWork's
+  in-stream `statusCodeValue: 402` frame carrying "Error in upstream
+  response") → 402 `insufficient_quota` with 「账号额度不足」, checked
+  before the "Error in upstream response" → 502 rule; non-402 upstream
+  failures stay 502; 404 → `model_unavailable`; 429/Retry-After parsed and
+  echoed; messages pass through `redactText`.
+- **Error model**: every error carries the model id sent upstream —
+  header `x-magpie-error-model`, body `error.model` and top-level `model`
+  (falls back to the requested model id when the model is unresolved); the
+  message gets `（模型 <id>）` appended when it doesn't already name it; SSE
+  error frames after the answer began carry `error.model` too; the local
+  cooldown 429 message names the model.
 - **Resilience**: gate defaults — per-account 2, global 8, spacing 250 ms,
   429 cooldown base 30 s / cap 10 min (overridden by `Retry-After`, capped).
   SSE idle timeout default 120 s. All tunable by env vars listed in
@@ -158,9 +168,9 @@ tested.
 Run from the plugin directory:
 
 ```text
-node --test                 -> 88 tests, 88 pass, 0 fail, exit 0
-node scripts/check.mjs      -> CHECK_OK tests=88 pass=88 fail=0 files=5
-                               syntax=11 patterns=25 markers=18, exit 0
+node --test                 -> 110 tests, 110 pass, 0 fail, exit 0
+node scripts/check.mjs      -> CHECK_OK tests=110 pass=110 fail=0 files=8
+                               syntax=14 patterns=25 markers=19, exit 0
 ```
 
 `scripts/check.mjs` fails with exit 1 if `tests/*.test.mjs` is missing,

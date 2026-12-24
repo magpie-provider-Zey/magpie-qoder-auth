@@ -230,7 +230,69 @@ test("429 Retry-After is returned and opens a cooldown that blocks the next requ
   assert.ok(Number(second.headers.get("Retry-After")) > 0)
   const body = await second.json()
   assert.match(body.error.message, /冷却/)
+  assert.match(body.error.message, /模型 deepseek-flash/)
+  assert.equal(body.error.model, "deepseek-flash")
+  assert.equal(second.headers.get("x-magpie-error-model"), "deepseek-flash")
   assert.equal(chatCalls, 1, "cooldown must not send another upstream chat")
+})
+
+test("upstream 429/404/400 errors name the upstream model id that failed", async (t) => {
+  withFastGate(t)
+  for (const [status, payload] of [
+    [429, { message: "too many requests" }],
+    [404, { message: "model not found" }],
+    [400, { message: "bad request" }],
+  ]) {
+    let sentKey = ""
+    installFetch(t, async (url, init) => {
+      if (url.includes("/model/list")) return jsonResponse(LISTING)
+      if (url.includes("agent_chat_generation")) {
+        sentKey = JSON.parse(_internal.decodeBody(init.body)).model_config.key
+        return jsonResponse(payload, status)
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+    const res = await callChat(plugin, qwenAuth(), { model: "deepseek-v4.1-flash-1017", stream: false, messages: [{ role: "user", content: "hi" }] })
+    assert.equal(res.status, status, String(status))
+    assert.equal(sentKey, "deepseek-flash")
+    assert.equal(res.headers.get("x-magpie-error-model"), "deepseek-flash", `header for ${status}`)
+    const body = await res.json()
+    assert.equal(body.error.model, "deepseek-flash", `error.model for ${status}`)
+    assert.equal(body.model, "deepseek-flash", `model for ${status}`)
+    assert.match(body.error.message, /模型 deepseek-flash/, `message for ${status}`)
+  }
+})
+
+test("QwenWork 402 Payment Required frame becomes 402 insufficient_quota naming the model, not 502", async (t) => {
+  withFastGate(t)
+  let chatCalls = 0
+  installFetch(t, async (url) => {
+    if (url.includes("/model/list")) return jsonResponse(LISTING)
+    if (url.includes("agent_chat_generation")) {
+      chatCalls += 1
+      return new Response(
+        `data: ${JSON.stringify({ headers: { "Content-Type": ["application/json"] }, body: JSON.stringify({ code: "402", message: "Error in upstream response" }), statusCodeValue: 402, statusCode: "Payment Required" })}\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      )
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  const plugin = await QwenWorkAuthPlugin({ client: clientStub() })
+  const auth = qwenAuth()
+  const res = await callChat(plugin, auth, { model: "deepseek-v4.1-flash-1017", stream: false, messages: [{ role: "user", content: "hi" }] })
+  assert.equal(res.status, 402)
+  assert.equal(chatCalls, 1)
+  assert.equal(res.headers.get("x-magpie-error-model"), "deepseek-flash")
+  const body = await res.json()
+  assert.equal(body.error.type, "insufficient_quota")
+  assert.match(body.error.message, /账号额度不足/)
+  assert.match(body.error.message, /模型 deepseek-flash/)
+  assert.doesNotMatch(body.error.message, /Qoder ended without an answer/)
+  assert.equal(body.error.model, "deepseek-flash")
+  // a 402 does not open the 429 cooldown: the next request still goes upstream
+  await callChat(plugin, auth, { model: "deepseek-v4.1-flash-1017", stream: false, messages: [{ role: "user", content: "hi" }] })
+  assert.equal(chatCalls, 2)
 })
 
 test("successful SSE chat echoes the requested model id, not the display name", async (t) => {

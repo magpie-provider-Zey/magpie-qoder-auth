@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.2.105-local.10 — 2026-12-24 错误带模型 ID；402 额度不足不再归成 502
+
+- **错误带模型 ID** (`index.mjs`): `errorResponse` 新增 `model` 字段——响应头 `x-magpie-error-model`、正文 `error.model` 与顶层 `model` 均写实际发往上游的模型 key（如 `deepseek-flash`；模型未解析时为请求的模型 ID），文案未含该 ID 时补 `（模型 <id>）`，仍走 `redactText` 脱敏。`ask` / `askLingma` / `answer` 的所有错误出口（上游 429/404/400/401/402/502/503/504、本地未知或禁用模型 400、冷却 429、积分用完 429、超时、流内错误帧）都带上模型；本地冷却 429 文案写明 `模型 <id>`。
+- **402 按额度不足上报** (`index.mjs`): `failure()` 把 `status === 402` 或 `code === "402"` 的判断移到 `UPSTREAM_FAILED`（"Error in upstream response" → 502）之前，返回 402 `insufficient_quota`，文案「账号额度不足（上游 HTTP 402…）」。QwenWork 流内帧 `statusCodeValue: 402` + `{"code":"402","message":"Error in upstream response"}` 不再变成 502「上游错误」；非 402 的 "Error in upstream response" 仍为 502；402 不进入 429 冷却（`noteRateLimit` 只认 429）。
+- 测试：`tests/error-classify.test.mjs` 增加 402 流内帧/非 402 对照与 `errorResponse` 模型字段用例；`tests/auth-plugin.test.mjs` 增加 429/404/400 与 402 流内帧端到端用例、冷却 429 文案与 `x-magpie-error-model` 断言；`tests/echo-sse.test.mjs` 增加回答前错误与 SSE 错误帧的模型字段断言。`node --test` 110/110、`node scripts/check.mjs` CHECK_OK（markers=19）。
+
 ## 0.2.105-local.9 — 2026-12-24 近 1M 上下文不再显示 1000K
 
 - **999,500–999,999 按 1M 显示** (`index.mjs`): `contextTagOf` / `limitContext` 把四舍五入到 1,000K 的真实窗口（QwenWork 的 Kimi K3.2 Flash 为 999,963）归一到 1,000,000，不再写 `1000K` tag（1M 徽章由前端画）；旧的 `1000K` 持久化 tag 会被清掉，其他 tag 文字保留；真实值仍留在 model 上供 `windowFor` 用。999,499 及以下照旧写 K tag（`999K`）。

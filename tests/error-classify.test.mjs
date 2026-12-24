@@ -72,6 +72,35 @@ test("402 becomes a quota error with insufficient_quota", () => {
   assert.match(f.message, /额度不足/)
 })
 
+test("QwenWork 402 Payment Required frame is quota, never the 502 Error in upstream response", () => {
+  for (const body of [
+    JSON.stringify({ code: "402", message: "Error in upstream response" }),
+    JSON.stringify({ message: "Error in upstream response" }),
+  ]) {
+    const f = failure(402, body)
+    assert.equal(f.status, 402)
+    assert.equal(f.type, "insufficient_quota")
+    assert.equal(f.signIn, "")
+    assert.match(f.message, /账号额度不足/)
+    assert.match(f.message, /HTTP 402/)
+  }
+  const other = failure(400, JSON.stringify({ message: "Error in upstream response" }))
+  assert.equal(other.status, 502, "a non-402 upstream failure is still a 502")
+})
+
+test("errorResponse carries the model id in the header, body and message", async () => {
+  const res = errorResponse({ status: 402, message: "账号额度不足（上游 HTTP 402，code 402）：Error in upstream response", model: "deepseek-flash", type: "insufficient_quota", code: "402" })
+  assert.equal(res.headers.get("x-magpie-error-model"), "deepseek-flash")
+  const body = await res.json()
+  assert.equal(body.error.model, "deepseek-flash")
+  assert.equal(body.model, "deepseek-flash")
+  assert.match(body.error.message, /模型 deepseek-flash/)
+  assert.equal(body.error.type, "insufficient_quota")
+  const plain = errorResponse({ status: 429, message: "slow（模型 flash）", model: "flash" })
+  const pbody = await plain.json()
+  assert.equal(pbody.error.message, "slow（模型 flash）", "message already naming the model is not doubled")
+})
+
 test("404 becomes model_unavailable", () => {
   const f = failure(404, JSON.stringify({ message: "model not found" }))
   assert.equal(f.status, 404)

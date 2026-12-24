@@ -2393,6 +2393,20 @@ function failure(status, text, headers) {
   // none, with the ceiling for ask to send again at (plugins#822)
   const range = MAX_TOKENS_RANGE.exec(msg)
   if (range) return { status: 400, message: `Qoder refused the request's max_tokens: ${msg}`, signIn: "", maxTokens: Number(range[2]) }
+  // Local patch: a 402 Payment Required is the account's quota, never the
+  // "Error in upstream response" 502. QwenWork sends it inside the stream
+  // as statusCodeValue 402 with body {"code":"402","message":"Error in
+  // upstream response"}, which the UPSTREAM_FAILED check below would have
+  // taken for a 502 first.
+  if (status === 402 || code === "402")
+    return {
+      status: 402,
+      message: `账号额度不足（上游 HTTP 402${code ? `，code ${code}` : ""}）：${msg.slice(0, 300)}`,
+      signIn: "",
+      type: "insufficient_quota",
+      code: code || 402,
+      ...(retryAfter ? { retryAfter } : {}),
+    }
   if (UPSTREAM_FAILED.test(msg)) return { status: 502, message: msg, signIn: "" }
   // a refused chat is the built-in's 401, which never marked the account
   // lapsed: only a refused refresh did (errorResponse says kept). Qoder's
@@ -2425,15 +2439,6 @@ function failure(status, text, headers) {
       type: "authentication_error",
     }
   }
-  if (status === 402)
-    return {
-      status: 402,
-      message: `额度不足（上游 HTTP 402${code ? `，code ${code}` : ""}）：${msg.slice(0, 300)}`,
-      signIn: "",
-      type: "insufficient_quota",
-      code: code || 402,
-      ...(retryAfter ? { retryAfter } : {}),
-    }
   if (status === 404)
     return {
       status: 404,
@@ -2461,15 +2466,23 @@ function failure(status, text, headers) {
 // (seconds) is sent as Retry-After. type and code, when failure names them
 // (a content refusal's content_filter and 406), go in place of qoder_error
 // and the status.
-const errorResponse = ({ status, message, signIn = status === 401 ? "kept" : undefined, retryAfter, type = "qoder_error", code = status }) =>
-  new Response(JSON.stringify({ error: { message: redactText(message), type, code } }), {
+const errorResponse = ({ status, message, signIn = status === 401 ? "kept" : undefined, retryAfter, type = "qoder_error", code = status, model }) => {
+  // Local patch: every error says which model it is about (the id sent
+  // upstream): header x-magpie-error-model, body error.model / model, and
+  // the message when it doesn't already name it.
+  const who = model ? String(model) : ""
+  let text = redactText(message)
+  if (who && !text.includes(who)) text += `（模型 ${who}）`
+  return new Response(JSON.stringify({ error: { message: text, type, code, ...(who ? { model: who } : {}) }, ...(who ? { model: who } : {}) }), {
     status,
     headers: {
       "Content-Type": "application/json",
       ...(signIn ? { "X-Magpie-Sign-In": signIn } : {}),
       ...(retryAfter > 0 ? { "Retry-After": String(retryAfter) } : {}),
+      ...(who ? { "x-magpie-error-model": who } : {}),
     },
   })
+}
 
 // ---- Qoder's queue -------------------------------------------------------------
 
@@ -3499,24 +3512,27 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
   }
   const id = "chatcmpl-" + hexID()
   const created = Math.floor(Date.now() / 1000)
+  // Local patch: errors from the answer carry the model that was asked for.
+  const who = model?.key || model?.id || requested
+  const err = (f) => errorResponse({ ...f, model: f.model || who })
   if (first.value?.error) {
     finish()
-    return errorResponse(first.value.error)
+    return err(first.value.error)
   }
   if (first.done) {
     finish()
-    return errorResponse({ status: 502, message: "Qoder ended without an answer" })
+    return err({ status: 502, message: "Qoder ended without an answer" })
   }
   if (chat[FORMAT]) {
     it = formatAnswer(it, first)
     first = await it.next()
     if (first.value?.error) {
       finish()
-      return errorResponse(first.value.error)
+      return err(first.value.error)
     }
     if (first.done) {
       finish()
-      return errorResponse({ status: 502, message: "Qoder ended without an answer" })
+      return err({ status: 502, message: "Qoder ended without an answer" })
     }
   }
   // local patch: drain leading upstream model events, then decide the served
@@ -3529,11 +3545,11 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
   }
   if (first.value?.error) {
     finish()
-    return errorResponse(first.value.error)
+    return err(first.value.error)
   }
   if (first.done) {
     finish()
-    return errorResponse({ status: 502, message: "Qoder ended without an answer" })
+    return err({ status: 502, message: "Qoder ended without an answer" })
   }
   const servedModel = servedModelFor(upstreamModel, requested, model)
 
@@ -3548,7 +3564,7 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
         const e = r.value
         if (e.error) {
           finish()
-          return errorResponse(e.error)
+          return err(e.error)
         }
         if (e.text) msg.content += e.text
         if (e.reasoning) reasoning += e.reasoning
@@ -3559,7 +3575,7 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
     } catch (e) {
       finish()
       const status = e?.status ?? 502
-      return errorResponse({
+      return err({
         status,
         message: e?.message ?? String(e),
         ...(e?.code ? { type: e.code === "stream_idle_timeout" ? "timeout" : "qoder_error", code: e.code } : {}),
@@ -3590,7 +3606,7 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
         const code = error?.code || "stream_error"
         const message = error?.message ?? String(error)
         try {
-          ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message, type: code === "stream_idle_timeout" ? "timeout" : "qoder_error", code } })}\n\n`))
+          ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message, type: code === "stream_idle_timeout" ? "timeout" : "qoder_error", code, ...(who ? { model: who } : {}) }, ...(who ? { model: who } : {}) })}\n\n`))
           ctl.close()
         } catch {}
         return
@@ -3617,7 +3633,7 @@ async function answer({ it, first }, chat, requested = chat.model, model = null,
         // a content refusal says its type here too; magpie replays nothing
         // once the answer has begun
         const { message, status, type, code = status } = e.error
-        ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message, ...(type ? { type } : {}), code } })}\n\n`))
+        ctl.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: who && !String(message).includes(who) ? `${message}（模型 ${who}）` : message, ...(type ? { type } : {}), code, ...(who ? { model: who } : {}) }, ...(who ? { model: who } : {}) })}\n\n`))
         finish()
         ctl.close()
       }
@@ -5377,6 +5393,9 @@ const makePlugin = (site) => async (input) => {
   const ask = async (chat, cred, init, named = "", fallback = false, getAuth, asked = {}) => {
     asked.cred = cred
     let m
+    // Local patch: every error out of ask names the model it is about: the
+    // key sent upstream once resolved, else what the request asked for.
+    const mid = () => m?.key || chat.model
     let relogged = false
     let renamed = false
     let reclamped = false
@@ -5388,7 +5407,7 @@ const makePlugin = (site) => async (input) => {
     // A different sign-in may have replaced this one while the request
     // was in flight. Never replay this conversation into that account.
     const switched = (next) => site.enterpriseModels && listingKey(next) !== listingKey(cred)
-    const changedAccount = () => errorResponse({ status: 409, message: "the Qoder account or organization changed; refresh the model list and select a model again" })
+    const changedAccount = () => errorResponse({ status: 409, message: "the Qoder account or organization changed; refresh the model list and select a model again", model: mid() })
     try {
       const cached = await models(cred)
       let ms = cached
@@ -5405,9 +5424,9 @@ const makePlugin = (site) => async (input) => {
       const isOff = () => ms.off?.has(chat.model) ?? false
       const isDisabled = () => ms.disabled?.has(chat.model) ?? false
       if (isDisabled() && !isOff())
-        return errorResponse({ status: 400, message: `unknown or disabled model "${chat.model}"` })
+        return errorResponse({ status: 400, message: `unknown or disabled model "${chat.model}"`, model: mid() })
       if (site.listAllModels && isOff())
-        return errorResponse({ status: 400, message: `unknown or disabled model "${chat.model}"` })
+        return errorResponse({ status: 400, message: `unknown or disabled model "${chat.model}"`, model: mid() })
       // A model Qoder serves that the account's listing leaves out, or has
       // off, on a job token Qoder no longer honours in full: the token is
       // renewed once (relogin, as for a refused chat) and the list asked
@@ -5437,6 +5456,7 @@ const makePlugin = (site) => async (input) => {
               status: 429,
               message: `usage limit reached: the account's credits are used up (${spent}), and Qoder lists "${chat.model}" off for it until they refresh`,
               signIn: "",
+              model: mid(),
             })
           }
         }
@@ -5456,9 +5476,9 @@ const makePlugin = (site) => async (input) => {
       if (ms !== cached) rememberModels(cred, ms)
     } catch (e) {
       if (e instanceof SignInGone || e?.expired) return signedInError(e)
-      return errorResponse({ status: 502, message: e?.message ?? String(e) })
+      return errorResponse({ status: 502, message: e?.message ?? String(e), model: mid() })
     }
-    if (!m) return errorResponse({ status: 400, message: `unknown or disabled model "${chat.model}"` })
+    if (!m) return errorResponse({ status: 400, message: `unknown or disabled model "${chat.model}"`, model: mid() })
     const api = siteOf(site, cred).api
     const CHAT_URL = api + CHAT_PATH
     const task = taskOf(sessionOf(chat, named), chat)
@@ -5466,7 +5486,7 @@ const makePlugin = (site) => async (input) => {
     try {
       body = qoderBody(chat, m, named, task, siteOf(site, cred))
     } catch (e) {
-      return errorResponse({ status: 400, message: e?.message ?? String(e) })
+      return errorResponse({ status: 400, message: e?.message ?? String(e), model: mid() })
     }
     // Qoder's queue is waited out (queueWait) and the request sent again
     // under the request_set_id the queue knows, with a new request_id and
@@ -5502,10 +5522,11 @@ const makePlugin = (site) => async (input) => {
         if (cooling > 0)
           return errorResponse({
             status: 429,
-            message: `账号冷却中，请 ${Math.max(1, Math.ceil(cooling / 1000))} 秒后再试（上游 429 冷却）`,
+            message: `账号冷却中，请 ${Math.max(1, Math.ceil(cooling / 1000))} 秒后再试（上游 429 冷却，模型 ${mid()}）`,
             retryAfter: Math.max(1, Math.ceil(cooling / 1000)),
             type: "rate_limit_error",
             signIn: "",
+            model: mid(),
           })
         let releaseGate = null
         let gateReleased = false
@@ -5518,7 +5539,7 @@ const makePlugin = (site) => async (input) => {
         try {
           releaseGate = await gate.acquire(akey, callSignal)
         } catch (e) {
-          return errorResponse({ status: 502, message: e?.message ?? String(e) })
+          return errorResponse({ status: 502, message: e?.message ?? String(e), model: mid() })
         }
         let res, open
         let silent = false
@@ -5536,6 +5557,7 @@ const makePlugin = (site) => async (input) => {
               status: 504,
               message: `${siteOf(site, cred).name ?? "Qoder"} sent nothing for ${Math.round(QUEUE.silent / 1000)}s after the request (no first event); the call was dropped`,
               signIn: "",
+              model: mid(),
             })
           }
           if (res.ok)
@@ -5550,11 +5572,11 @@ const makePlugin = (site) => async (input) => {
           releaseOnce()
           if (silent) {
             const who = siteOf(site, cred).name ?? "Qoder"
-            return errorResponse({ status: 504, message: `${who} sent nothing for ${Math.round(QUEUE.silent / 1000)}s after the request (${res ? "no first event" : "no reply headers"}); the call was dropped`, signIn: "" })
+            return errorResponse({ status: 504, message: `${who} sent nothing for ${Math.round(QUEUE.silent / 1000)}s after the request (${res ? "no first event" : "no reply headers"}); the call was dropped`, signIn: "", model: mid() })
           }
           if (e?.code === "stream_idle_timeout")
-            return errorResponse({ status: 504, message: e.message, type: "timeout", code: e.code, signIn: "" })
-          return errorResponse({ status: 502, message: e.message })
+            return errorResponse({ status: 504, message: e.message, type: "timeout", code: e.code, signIn: "", model: mid() })
+          return errorResponse({ status: 502, message: e.message, model: mid() })
         } finally {
           clearTimeout(hush)
           pendingRead = undefined
@@ -5565,6 +5587,7 @@ const makePlugin = (site) => async (input) => {
             status: 504,
             message: `${siteOf(site, cred).name ?? "Qoder"} sent nothing for ${Math.round(QUEUE.silent / 1000)}s after the request (no first event); the call was dropped`,
             signIn: "",
+            model: mid(),
           })
         }
         const f = !res.ok ? failure(res.status, (await res.text()).slice(0, 1 << 20), res.headers) : open.first.value?.error
@@ -5592,7 +5615,7 @@ const makePlugin = (site) => async (input) => {
               continue
             }
           }
-          return errorResponse({ ...f, signIn: "expired" })
+          return errorResponse({ ...f, signIn: "expired", model: mid() })
         }
         // Qoder asking whether to go on with the account's Credits (145,
         // 146): sent once more with Cosy-Paid-Confirmed, as Qoder's
@@ -5624,7 +5647,7 @@ const makePlugin = (site) => async (input) => {
         // its 503 goes back at once, saying the queue, and the next is asked
         if (!f?.queue)
           return f
-            ? errorResponse(f)
+            ? errorResponse({ ...f, model: mid() })
             : answer(open, chat, chat.model, m, releaseOnce).catch((e) => {
                 releaseOnce()
                 throw e
@@ -5640,7 +5663,7 @@ const makePlugin = (site) => async (input) => {
         queueLog(said, ask, `queued (${QUEUED}) on send ${sent + 1}: ${queueSays(f.queue)}`)
         if (fallback) {
           queueLog(said, ask, "not waited: another candidate follows")
-          return giveUp(errorResponse(f))
+          return giveUp(errorResponse({ ...f, model: mid() }))
         }
         // the queue said it was through each time, and each resend was
         // queued again: said in the refusal, with the queue's last status,
@@ -5648,7 +5671,7 @@ const makePlugin = (site) => async (input) => {
         if (waited >= QUEUE.recoveries) {
           const again = `Qoder's queue let it through ${waited} times and queued each resend again; its last status: ${queueSays(ask.last)}`
           queueLog(said, ask, `the wait ends: ${again}`)
-          return giveUp(errorResponse({ ...f, message: `${f.message} (${again})` }))
+          return giveUp(errorResponse({ ...f, model: mid(), message: `${f.message} (${again})` }))
         }
         if (chat.stream && !held) {
           held = holdQueued(f, init.signal)
@@ -5658,9 +5681,9 @@ const makePlugin = (site) => async (input) => {
         }
         try {
           if (!(await queueWait(api, cred, ask, f.queue, signal, deadline, siteOf(site, cred))))
-            return giveUp(errorResponse(ask.stuck ? { ...f, message: `${f.message} (the queue hasn't moved in ${Math.round(QUEUE.stuck / 60_000)} minutes with nothing ahead)` } : f))
+            return giveUp(errorResponse({ ...f, model: mid(), ...(ask.stuck ? { message: `${f.message} (the queue hasn't moved in ${Math.round(QUEUE.stuck / 60_000)} minutes with nothing ahead)` } : {}) }))
         } catch (e) {
-          return giveUp(errorResponse({ status: 502, message: e?.message ?? String(e) }))
+          return giveUp(errorResponse({ status: 502, message: e?.message ?? String(e), model: mid() }))
         }
         waited++
       }
@@ -5672,6 +5695,7 @@ const makePlugin = (site) => async (input) => {
           status: e?.status ?? 502,
           message: e?.message ?? String(e),
           ...(e?.code ? { type: e.code === "stream_idle_timeout" ? "timeout" : "qoder_error", code: e.code } : {}),
+          model: mid(),
         }),
       )
       .finally(() => {
@@ -5691,7 +5715,7 @@ const makePlugin = (site) => async (input) => {
     asked.cred = cred
     const list = LINGMA_MODELS.map(lingmaModel)
     const want = list.find((x) => x.key === chat.model || x.id === chat.model || (Array.isArray(x.aliases) && x.aliases.includes(chat.model)))
-    if (!want) return errorResponse({ status: 400, message: `unknown model "${chat.model}"; this dedicated domain serves ${list.map((x) => x.id ?? x.key).join(", ")}` })
+    if (!want) return errorResponse({ status: 400, message: `unknown model "${chat.model}"; this dedicated domain serves ${list.map((x) => x.id ?? x.key).join(", ")}`, model: chat.model })
     const order = [want, ...list.filter((x) => x !== want)]
     const task = taskOf(sessionOf(chat, named), chat)
     const tools = chat.tool_choice !== "none" ? (chat.tools ?? []).filter((t) => t?.type === "function") : []
@@ -5705,7 +5729,7 @@ const makePlugin = (site) => async (input) => {
       try {
         body = qoderBody(chat, m, named, task, s)
       } catch (e) {
-        return errorResponse({ status: 400, message: e?.message ?? String(e) })
+        return errorResponse({ status: 400, message: e?.message ?? String(e), model: m.key })
       }
       const wire = encodeBody(JSON.stringify(body))
       const call = new AbortController()
@@ -5715,7 +5739,7 @@ const makePlugin = (site) => async (input) => {
         res = await fetch(url, { method: "POST", headers: lingmaHeaders(url, cred, wire, s), body: wire, signal })
         if (res.ok) open = await opened(res, tools)
       } catch (e) {
-        return errorResponse({ status: 502, message: e.message })
+        return errorResponse({ status: 502, message: e.message, model: m.key })
       }
       const f = !res.ok ? failure(res.status, (await res.text()).slice(0, 1 << 20), res.headers) : open.first.value?.error
       if (f) call.abort()
@@ -5733,7 +5757,7 @@ const makePlugin = (site) => async (input) => {
             continue
           }
         }
-        return errorResponse({ status: 401, message: `the sign-in lapsed — open Qoder CN IDE so it signs in again (${String(f.message).slice(0, 300)})`, signIn: "expired" })
+        return errorResponse({ status: 401, message: `the sign-in lapsed — open Qoder CN IDE so it signs in again (${String(f.message).slice(0, 300)})`, signIn: "expired", model: m.key })
       }
       if (!reclamped && reclamp(f, body, m)) {
         reclamped = true
@@ -5744,7 +5768,7 @@ const makePlugin = (site) => async (input) => {
         i++
         continue
       }
-      if (f) return errorResponse(f)
+      if (f) return errorResponse({ ...f, model: m.key })
       task.answered = true
       return answer(open, chat, m.key, m)
     }

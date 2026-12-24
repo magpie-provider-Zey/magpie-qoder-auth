@@ -68,7 +68,7 @@
 |---|---|
 | 登录被拒（无 code、105，或明确的登录失效措辞） | 401 `lapsed`，续期一次后重试；续期失败或拒绝则 401 + `X-Magpie-Sign-In: expired` |
 | 带其它 code 的 401 / 403（风控、权限、内容） | 保留上游状态与 code（403 的 `type: "forbidden"`），不当作登录失效，不续期 |
-| 402 额度不足 | 402 `insufficient_quota` + 中文提示（本地补丁） |
+| 402 额度不足（含流内 `statusCodeValue: 402` 帧、`code: "402"` 与 "Error in upstream response"） | 402 `insufficient_quota` + 中文提示「账号额度不足」，不归成 502、不触发 429 冷却（本地补丁） |
 | 404 | 404 `model_unavailable` + 中文提示（本地补丁） |
 | 429 且带 `Retry-After` | 429，透传 `Retry-After`，开启按账号冷却（本地补丁） |
 | 额度类 code（110、112–119、122） | 429 |
@@ -78,10 +78,12 @@
 | 排队（10605，含 `RESOURCE_LIMIT` / `isQueued`） | 按 Qoder 客户端方式查队列并等待；流式请求立刻回 200 并用 SSE 注释保活（最长 1 小时；队首 5 分钟不动则 503）；有下一个候选（`x-magpie-fallback: 1`）时立即 503 交给下一个 |
 | 内容安全拒绝（406 或 code 406） | 400 `content_filter` + 上游原文，账号不休息 |
 | 请求本身被拒（416、430、80411、80412、100400–100403） | 400 + 上游原文 |
-| "Error in upstream response" | 502，让 magpie 重试或换号 |
+| "Error in upstream response"（非 402） | 502，让 magpie 重试或换号 |
 | `max_tokens` 超范围 | 按上游给的 N 重发一次，之后该模型的请求默认带 N；QoDuck（`lmodel`）不超过 131072 |
 | 回答开始前失败 | 上游状态码 |
 | 回答开始后失败 | 流以错误帧结束 |
+
+所有错误响应（含本地 400/冷却 429/未知模型）都带出模型 ID（本地补丁）：响应头 `x-magpie-error-model` 与正文 `error.model` / `model` 为实际发往上游的模型 key（如 `deepseek-flash`），文案中没有该 ID 时在末尾补 `（模型 <id>）`，全程脱敏（`redactText`）。流式回答开始后的错误帧同样带 `error.model`。
 
 ### 本地补丁
 
@@ -89,6 +91,7 @@
 - 上下文显示：真实窗口 ≥ 1,000,000 的模型 `limit.context` 统一写 `1,000,000`（前端显示 `1M`），真实窗口仍保留给 `windowFor` 与 `model_config.max_input_tokens`；小于 1M 的模型保留真实 `limit.context` 并写模型 tag（如 `259K`、`131K`、`40K`），已有 tag 会合并为 `180K · 原tag` 并按码点截到 16；真实 context ≥ 1M 时会去掉旧的 K tag（如 `180K`），其它 tag 文字保留；未知的 context/output 不再写 0。上下文同时读取 `context_length` / `contextLength` / `max_input_tokens`。
 - 模型权限过滤：只列出账号目录中真实可用的模型，`enable:false`、`enabled:false`、`isEnabled:false`、`disabled:true`、`available:false`、`hidden:true` 或 `presentation.visible:false` 等明确字段的条目会被过滤（字符串布尔不区分大小写，`TRUE/FALSE/1/0/yes/no/on/off` 均识别）；过滤结果为空时按设计回退，但保留非 chat/别名排除和显式禁用约束，不会重新列出禁用模型，也不会覆盖成功读取的目录；禁用模型的请求在本地返回 400（或原有的 off/429 处理），不发上游。组织私有且禁用/不可用的 key 即使目录只含这些条目也会从列表和回退表剔除，请求在本地返回 400，不加入共享续期键集合，不触发 relogin/off。
 - 公开 ID：Qoder/CN/Teams 的 `smodel`、`cmodel`、`qmodel_38max`、`qfmodel`、`qmodel_latest`、`qmodel`、`kmodel_latest`、`kmodel`、`gmodel`、`gfmodel`、`dmodel`、`dfmodel`、`mmodel`、`lmodel` 以及 Lingma 的 3 个 raw key 映射为干净公开 ID，QwenWork 与 QwenWork 企业版（`qwenwork-enterprise`）的 `deepseek-flash` 映射为 `deepseek-v4.1-flash-1017`；显示名包含公开 ID 字母数字、不露 raw key；上游请求仍用 raw key（`apiId` / `model_config.key`），旧 raw key 保留为请求别名。config 迁移会把旧 raw 槽位的 tag/name/limit 合并进公开 ID 条目，已持久化的真实 live limit 优先于静态快照；旧持久化公开槽（如 QwenWork `flash`/`pro` 的旧名 `标准`/`高级`）在 config 钩子和 `provider.models` 回退表都会补公开 ID 字母数字到显示名；Qoder CN config 钩子也把 Lingma 旧 raw 槽（`dashscope_qmodel`/`q36fmodel`）迁移到公开 ID。
+- 错误归属：错误响应头 `x-magpie-error-model`、正文 `error.model`/`model` 带出实际发往上游的模型 ID（未解析到模型时为请求的模型 ID），文案补 `（模型 <id>）`；本地冷却 429 文案写明模型。402 Payment Required（含 QwenWork 流内 `statusCodeValue: 402` + `code: "402"` + "Error in upstream response"）按 `insufficient_quota` 上报，文案为「账号额度不足」，不再被 "Error in upstream response" 规则归成 502；非 402 的该报错仍为 502；冷却逻辑只认 429，不受影响。
 - 思考字段 `reasoning_content` 与 `reasoning` 双写（JSON 与 SSE delta）。
 - `src/pacing.mjs` 请求节流，`src/redact.mjs` 凭据脱敏。
 - 细节见 `docs/LOCAL-PATCHES.md`，变更见 `CHANGELOG.md`。
